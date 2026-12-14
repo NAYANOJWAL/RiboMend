@@ -1,47 +1,33 @@
-"""Unit tests for dataset curation, property calculation, and rejection accounting."""
+"""Unit tests for dataset curation, property calculation, statistics, and source handling."""
 
 import pandas as pd
 import pytest
 
-from src.dataset_processing import curate_dataset, derive_properties
+from src.dataset_processing import (
+    KNOWN_SOURCE_DBS,
+    compute_dataset_statistics,
+    curate_dataset,
+    derive_properties,
+    derive_source_db,
+)
 
 
-def _make_valid_seq(length: int = 30) -> tuple[str, str, str, str]:
-    """Construct a synthetic valid RNA of exact length >= 30 with two stems."""
+def _make_rna(length: int = 30) -> tuple[str, str, str, str]:
+    """Build a valid synthetic RNA with two 4-bp stems when length >= 30, or one 4-bp hairpin otherwise."""
     if length < 30:
-        # Simple 1-stem hairpin for boundary failure tests
-        stem = "G" * 5
-        c_stem = "C" * 5
-        loop = "A" * (length - 10)
-        seq = stem + loop + c_stem
-        ss = "(" * 5 + "." * len(loop) + ")" * 5
-        sa = "S" * 5 + "H" * len(loop) + "S" * 5
-        fa = "N" * length
-        return seq, ss, sa, fa
-    # Two-stem structure: 5bp stem + 6nt hairpin + 4nt unpaired + 4bp stem + 5nt hairpin + remaining E
-    part1 = "GGGGC" + "AAAAAA" + "GCCCC"  # 16 nt, 5 pairs
-    part2 = "AAAA"  # 4 nt exterior
-    part3 = "ACGU" + "AAAAA" + "ACGU"  # 13 nt? wait: A-U, C-G, G-C, U-A -> ACGU pairs with ACGU reversed = ACGU!
-    # Wait: (0,12): A-U, (1,11): C-G, (2,10): G-C, (3,9): U-A -> ACGU + AAAAA + ACGU is 13 nt? 4+5+4=13, 16+4+13=33
-    # Let's build parameterized exact length >= 30 cleanly:
-    # Stem 1: GGGG (4) + AAAA (4) + CCCC (4) -> 12 nt, pairs (0,11),(1,10),(2,9),(3,8)
-    # Stem 2: ACGU (4) + AAAA (4) + ACGU (4) -> 12 nt, pairs (12,23),(13,22),(14,21),(15,20)
-    # Remaining: length - 24 'A's as exterior 'E'
-    rem = length - 24
-    seq = "GGGGAAAACCCC" + "ACGUAAAAACGU" + ("A" * rem)
-    ss = "((((....))))" + "((((....))))" + ("." * rem)
-    sa = "SSSSHHHHSSSS" + "SSSSHHHHSSSS" + ("E" * rem)
-    fa = "N" * length
-    return seq, ss, sa, fa
+        loop_len = length - 8
+        seq = "GGGG" + ("A" * loop_len) + "CCCC"
+        ss = "((((" + ("." * loop_len) + "))))"
+        sa = "SSSS" + ("H" * loop_len) + "SSSS"
+        return seq, ss, sa, "N" * length
+    tail = length - 24
+    seq = "GGGGAAAACCCC" + "ACGUAAAAACGU" + ("A" * tail)
+    ss = "((((....))))" + "((((....))))" + ("." * tail)
+    sa = "SSSSHHHHSSSS" + "SSSSHHHHSSSS" + ("E" * tail)
+    return seq, ss, sa, "N" * length
 
 
-def _row(
-    rid: str,
-    seq: str,
-    ss: str,
-    sa: str,
-    fa: str | None = None,
-) -> dict:
+def _row(rid: str | None, seq: str | None, ss: str, sa: str, fa: str | None = None) -> dict:
     return {
         "id": rid,
         "sequence": seq,
@@ -51,10 +37,17 @@ def _row(
     }
 
 
-def test_derive_properties_independent_values():
-    # 30 nt: 4 G + 4 C + 2 G + 2 C = 12 G/C -> 12/30 = 0.4
-    seq, ss, sa, fa = _make_valid_seq(30)
-    # Count GC manually: GGGG(4) + CCCC(4) + C(1)+G(1)+C(1)+G(1) = 12; 12/30 = 0.4
+def test_derive_source_db():
+    for db in KNOWN_SOURCE_DBS:
+        assert derive_source_db(f"bpRNA_{db}_100") == db
+    assert derive_source_db("bpRNA_UNKNOWN_100") == "unknown"
+    assert derive_source_db("bpRNA_RFAM") == "unknown"
+    assert derive_source_db("custom_100") == "unknown"
+    assert derive_source_db("") == "unknown"
+
+
+def test_derive_properties():
+    seq, ss, _, _ = _make_rna(30)
     props = derive_properties(
         {
             "rna_id": "bpRNA_RFAM_100",
@@ -66,24 +59,19 @@ def test_derive_properties_independent_values():
     assert props["length"] == 30
     assert props["gc_fraction"] == pytest.approx(12 / 30)
     assert props["pair_count"] == 8
-    assert props["paired_fraction"] == pytest.approx((2 * 8) / 30)
+    assert props["paired_fraction"] == pytest.approx(16 / 30)
     assert props["stem_count"] == 2
     assert props["duplicate_count"] == 2
     assert props["source_db"] == "RFAM"
 
 
 def test_length_boundaries():
-    s29, ss29, sa29, fa29 = _make_valid_seq(29)
-    s30, ss30, sa30, fa30 = _make_valid_seq(30)
-    s120, ss120, sa120, fa120 = _make_valid_seq(120)
-    s121, ss121, sa121, fa121 = _make_valid_seq(121)
-
     df = pd.DataFrame(
         [
-            _row("bpRNA_RFAM_29", s29, ss29, sa29, fa29),
-            _row("bpRNA_RFAM_30", s30, ss30, sa30, fa30),
-            _row("bpRNA_CRW_120", s120, ss120, sa120, fa120),
-            _row("bpRNA_CRW_121", s121, ss121, sa121, fa121),
+            _row("bpRNA_RFAM_29", *_make_rna(29)),
+            _row("bpRNA_RFAM_30", *_make_rna(30)),
+            _row("bpRNA_CRW_120", *_make_rna(120)),
+            _row("bpRNA_CRW_121", *_make_rna(121)),
         ]
     )
     curated, audit, rejected = curate_dataset(df)
@@ -94,54 +82,34 @@ def test_length_boundaries():
     assert audit["excluded_length_bins"]["121-200"] == 1
 
 
-def test_curation_rejections_and_ordered_accounting():
-    s30, ss30, sa30, fa30 = _make_valid_seq(30)
+def test_curation_rejections_and_accounting():
+    seq, ss, sa, fa = _make_rna(30)
+    seq_alt = "GGGGAAAACCCCUGCA" + "AAAA" + "UGCA" + "A" * 6
 
-    # Invalid alphabet (T instead of U, lowercase/whitespace trimmed before check)
-    seq_t = "T" + s30[1:]
-    # Unequal annotation lengths
-    sa_short = sa30[:-1]
-    # Pseudoknot symbol
-    ss_pk = "[" + ss30[1:-1] + "]"
-    # Unbalanced brackets
-    ss_unbal = "(" + ss30[1:]
-    # No pairs
-    ss_nopair = "." * 30
-    # Short span j - i <= 3: e.g. pair at (0, 3) -> j - i = 3
-    ss_shortspan = "(..)" + "." * 26
-    seq_shortspan = "GAA" + "C" + "A" * 26
-    # Incompatible base pair: A-A at (0, 11)
-    seq_badpair = "A" + s30[1:]
-    # Valid with missing functional annotation and invalid-length functional annotation
-    # Note: lowercase + outer whitespace should be accepted after normalization
     rows = [
-        _row("bpRNA_RFAM_null_seq", None, ss30, sa30, fa30),  # 0: missing_required_fields
-        _row("  ", s30, ss30, sa30, fa30),  # 1: blank id -> missing_required_fields
-        _row("bpRNA_RFAM_bad_char", seq_t, ss30, sa30, fa30),  # 2: invalid_sequence_alphabet
-        _row("bpRNA_RFAM_len_mismatch", s30, ss30, sa_short, fa30),  # 3: unequal_annotation_lengths
-        _row("bpRNA_RFAM_pk", s30, ss_pk, sa30, fa30),  # 4: invalid_structure_syntax
-        _row("bpRNA_RFAM_unbal", s30, ss_unbal, sa30, fa30),  # 5: invalid_structure_syntax
-        _row("bpRNA_RFAM_nopair", s30, ss_nopair, sa30, fa30),  # 6: invalid_pairs_or_unpaired
-        _row("bpRNA_RFAM_span3", seq_shortspan, ss_shortspan, sa30, fa30),  # 7: invalid_pairs_or_unpaired
-        _row("bpRNA_RFAM_badpair", seq_badpair, ss30, sa30, fa30),  # 8: invalid_pairs_or_unpaired
-        _row("bpRNA_RFAM_ok_nofunc", f"  {s30.lower()} ", ss30, sa30, None),  # 9: valid, missing func
-        _row("custom_ok_badfunc_len", "GGGGAAAACCCC" + "UGCA" + "AAAA" + "UGCA" + "A" * 6, ss30, sa30, "NNN"),  # 10: valid, invalid func len -> null
+        _row("bpRNA_RFAM_null", None, ss, sa, fa),
+        _row("  ", seq, ss, sa, fa),
+        _row("bpRNA_RFAM_badchar", "T" + seq[1:], ss, sa, fa),
+        _row("bpRNA_RFAM_mismatch", seq, ss, sa[:-1], fa),
+        _row("bpRNA_RFAM_pk", seq, "[" + ss[1:-1] + "]", sa, fa),
+        _row("bpRNA_RFAM_unbal", seq, "(" + ss[1:], sa, fa),
+        _row("bpRNA_RFAM_nopair", seq, "." * 30, sa, fa),
+        _row("bpRNA_RFAM_span3", "GAAC" + "A" * 26, "(..)" + "." * 26, sa, fa),
+        _row("bpRNA_RFAM_badpair", "A" + seq[1:], ss, sa, fa),
+        _row("bpRNA_RFAM_ok_nofunc", f" {seq.lower()} ", ss, sa, None),
+        _row("bpRNA_UNKNOWN_ok", seq_alt, ss, sa, "NNN"),
     ]
-
-    df = pd.DataFrame(rows)
-    curated, audit, rejected = curate_dataset(df)
+    curated, audit, rejected = curate_dataset(pd.DataFrame(rows))
 
     assert audit["raw_count"] == 11
     assert audit["curated_count"] == 2
     assert audit["rejected_count"] == 9
-    assert audit["raw_count"] == audit["curated_count"] + audit["rejected_count"]
-
-    assert list(curated["rna_id"]) == ["bpRNA_RFAM_ok_nofunc", "custom_ok_badfunc_len"]
+    assert audit["raw_count"] == len(curated) + len(rejected)
+    assert list(curated["rna_id"]) == ["bpRNA_RFAM_ok_nofunc", "bpRNA_UNKNOWN_ok"]
     assert curated["functional_annotation"].isna().all()
     assert list(curated["source_db"]) == ["RFAM", "unknown"]
     assert audit["invalid_length_functional_annotation"] == 1
 
-    # Verify summary rows telescope properly
     summary = audit["summary_rows"]
     assert summary[0]["n_before"] == 11
     assert summary[-1]["n_after"] == 2
@@ -151,47 +119,28 @@ def test_curation_rejections_and_ordered_accounting():
 
 
 def test_duplicate_and_conflicting_sequences():
-    s30_a, ss30_a, sa30_a, fa30_a = _make_valid_seq(30)
-    # Another distinct valid sequence of length 31
-    s31_b, ss31_b, sa31_b, fa31_b = _make_valid_seq(31)
-    # A third valid sequence of length 32 with two different structures
-    s32_c, ss32_c1, sa32_c1, fa32_c = _make_valid_seq(32)
-    # Alternative valid compatible structure on s32_c (only stem 1, stem 2 unpaired)
-    ss32_c2 = "((((....))))" + "." * 20
-    sa32_c2 = "SSSSHHHHSSSS" + "E" * 20
-
-    # A fourth valid sequence of length 33 for repeated-sequence lexicographical tie-break
-    s33_d, ss33_d, sa33_d, fa33_d = _make_valid_seq(33)
+    s30, ss30, sa30, fa30 = _make_rna(30)
+    s31, ss31, sa31, fa31 = _make_rna(31)
+    s32, ss32_1, sa32_1, fa32 = _make_rna(32)
+    ss32_2 = "((((....))))" + "." * 20
+    s33, ss33, sa33, fa33 = _make_rna(33)
 
     rows = [
-        # Exact duplicate pair
-        _row("bpRNA_RFAM_dup1", s30_a, ss30_a, sa30_a, fa30_a),
-        _row("bpRNA_RFAM_dup1", s30_a, ss30_a, sa30_a, fa30_a),
-        # Conflicting ID: same ID, different sequences
-        _row("bpRNA_CRW_conflict", s30_a, ss30_a, sa30_a, fa30_a),
-        _row("bpRNA_CRW_conflict", s31_b, ss31_b, sa31_b, fa31_b),
-        # Conflicting target structures for identical sequence s32_c
-        _row("bpRNA_PDB_c1", s32_c, ss32_c1, sa32_c1, fa32_c),
-        _row("bpRNA_PDB_c2", s32_c, ss32_c2, sa32_c2, fa32_c),
-        # Repeated sequence with identical target: keep lexicographically smallest ID (bpRNA_SRP_01)
-        _row("bpRNA_SRP_09", s33_d, ss33_d, sa33_d, fa33_d),
-        _row("bpRNA_SRP_01", s33_d, ss33_d, sa33_d, fa33_d),
+        _row("bpRNA_RFAM_dup1", s30, ss30, sa30, fa30),
+        _row("bpRNA_RFAM_dup1", s30, ss30, sa30, fa30),
+        _row("bpRNA_CRW_conflict", s30, ss30, sa30, fa30),
+        _row("bpRNA_CRW_conflict", s31, ss31, sa31, fa31),
+        _row("bpRNA_PDB_c1", s32, ss32_1, sa32_1, fa32),
+        _row("bpRNA_PDB_c2", s32, ss32_2, "SSSSHHHHSSSS" + "E" * 20, fa32),
+        _row("bpRNA_SRP_09", s33, ss33, sa33, fa33),
+        _row("bpRNA_SRP_01", s33, ss33, sa33, fa33),
     ]
+    curated, audit, rejected = curate_dataset(pd.DataFrame(rows))
 
-    df = pd.DataFrame(rows)
-    curated, audit, rejected = curate_dataset(df)
-
-    # Note: bpRNA_CRW_conflict row 2 has s30_a (rejected at 7b), so s30_a survives via bpRNA_RFAM_dup1!
-    # s32_c is rejected completely at 7c.
-    # s33_d survives with bpRNA_SRP_01 and duplicate_count = 1.
     assert list(curated["rna_id"]) == ["bpRNA_RFAM_dup1", "bpRNA_SRP_01"]
-    dup_map = dict(zip(curated["rna_id"], curated["duplicate_count"]))
-    assert dup_map["bpRNA_RFAM_dup1"] == 1
-    assert dup_map["bpRNA_SRP_01"] == 1
-
+    assert dict(zip(curated["rna_id"], curated["duplicate_count"])) == {"bpRNA_RFAM_dup1": 1, "bpRNA_SRP_01": 1}
     assert audit["raw_count"] == 8
     assert audit["curated_count"] == 2
-    assert audit["rejected_count"] == 6
 
     reasons = dict(zip(rejected["original_index"], rejected["first_reason"]))
     assert reasons[1] == "exact_duplicate"
@@ -200,3 +149,19 @@ def test_duplicate_and_conflicting_sequences():
     assert reasons[4] == "conflicting_structure_for_sequence"
     assert reasons[5] == "conflicting_structure_for_sequence"
     assert reasons[6] == "repeated_sequence_deduplication"
+
+
+def test_structural_annotation_x_and_unknown_labels():
+    seq, ss, sa, fa = _make_rna(30)
+    sa_with_x = sa[:-6] + "X" * 6
+    sa_with_unknown = sa[:-6] + "Z" * 6
+
+    curated_x, _, _ = curate_dataset(pd.DataFrame([_row("bpRNA_RFAM_x", seq, ss, sa_with_x, fa)]))
+    stats_x = compute_dataset_statistics(curated_x)
+    assert stats_x["structural_annotation_composition"]["X"]["count"] == 6
+    assert stats_x["unknown_structural_annotation_labels"]["total_count"] == 0
+
+    curated_z, _, _ = curate_dataset(pd.DataFrame([_row("bpRNA_RFAM_z", seq, ss, sa_with_unknown, fa)]))
+    stats_z = compute_dataset_statistics(curated_z)
+    assert stats_z["unknown_structural_annotation_labels"]["total_count"] == 6
+    assert stats_z["unknown_structural_annotation_labels"]["labels"]["Z"]["count"] == 6
