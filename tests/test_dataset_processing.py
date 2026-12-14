@@ -92,7 +92,7 @@ def test_curation_rejections_and_accounting():
         _row("bpRNA_RFAM_badchar", "T" + seq[1:], ss, sa, fa),
         _row("bpRNA_RFAM_mismatch", seq, ss, sa[:-1], fa),
         _row("bpRNA_RFAM_pk", seq, "[" + ss[1:-1] + "]", sa, fa),
-        _row("bpRNA_RFAM_unbal", seq, "(" + ss[1:], sa, fa),
+        _row("bpRNA_RFAM_unbal", seq, "." + ss[1:], sa, fa),
         _row("bpRNA_RFAM_nopair", seq, "." * 30, sa, fa),
         _row("bpRNA_RFAM_span3", "GAAC" + "A" * 26, "(..)" + "." * 26, sa, fa),
         _row("bpRNA_RFAM_badpair", "A" + seq[1:], ss, sa, fa),
@@ -109,6 +109,25 @@ def test_curation_rejections_and_accounting():
     assert curated["functional_annotation"].isna().all()
     assert list(curated["source_db"]) == ["RFAM", "unknown"]
     assert audit["invalid_length_functional_annotation"] == 1
+
+    reasons = dict(zip(rejected["original_index"], rejected["first_reason"]))
+    details = dict(zip(rejected["original_index"], rejected["rejection_detail"]))
+    assert reasons == {
+        0: "missing_required_fields",
+        1: "missing_required_fields",
+        2: "invalid_sequence_alphabet",
+        3: "unequal_annotation_lengths",
+        4: "invalid_structure_syntax",
+        5: "invalid_structure_syntax",
+        6: "invalid_pairs_or_unpaired",
+        7: "invalid_pairs_or_unpaired",
+        8: "invalid_pairs_or_unpaired",
+    }
+    assert details[4] == "unsupported structure symbol"
+    assert details[5] == "unmatched closing bracket"
+    assert details[6] == "no_pairs"
+    assert details[7] == "pair_span_too_short"
+    assert details[8] == "incompatible_base_pair"
 
     summary = audit["summary_rows"]
     assert summary[0]["n_before"] == 11

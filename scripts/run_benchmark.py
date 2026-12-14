@@ -1,0 +1,258 @@
+"""Run reference RNA folding benchmark profile task."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import RNA
+
+from src.config import PRIMARY_RANGE
+from src.dataset_processing import compute_numeric_summary
+from src.structure_analysis import compare_pairs, fold_mfe, make_model, parse_pairs
+
+PROFILE_COLUMNS = [
+    "rna_id",
+    "reference_mfe_structure",
+    "reference_mfe_energy",
+    "annotated_distance",
+    "annotated_f1",
+    "fold_status",
+    "error",
+]
+
+NAVY = "#1B365D"
+TEAL = "#008080"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_curated_input(df: pd.DataFrame) -> None:
+    required = {"rna_id", "sequence", "annotated_structure"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required columns: {sorted(missing)}")
+    if df.empty:
+        raise ValueError("Input dataset is empty")
+    if df["rna_id"].isna().any() or not df["rna_id"].is_unique:
+        raise ValueError("rna_id must be non-null and unique")
+    min_len, max_len = PRIMARY_RANGE
+    for rna_id, seq, ss in zip(df["rna_id"], df["sequence"], df["annotated_structure"]):
+        if not isinstance(seq, str) or not isinstance(ss, str):
+            raise ValueError(f"Non-string sequence or structure for {rna_id}")
+        if not (min_len <= len(seq) <= max_len) or len(seq) != len(ss):
+            raise ValueError(f"Invalid length or mismatch for {rna_id}")
+        parse_pairs(ss)
+
+
+def _plot_reference_agreement(
+    norm_distances: pd.Series,
+    f1_values: pd.Series,
+    out_path: Path,
+) -> None:
+    n_ok = len(f1_values)
+    fig, (ax_dist, ax_f1) = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=300)
+    fig.patch.set_facecolor("white")
+
+    for ax in (ax_dist, ax_f1):
+        ax.set_facecolor("white")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.grid(axis="y", color="#E2E8F0", linestyle="--", linewidth=0.7)
+        ax.set_axisbelow(True)
+
+    max_d = float(norm_distances.max()) if n_ok else 1.0
+    dist_bins = np.linspace(0.0, max(max_d, 0.05), 21)
+    ax_dist.hist(norm_distances, bins=dist_bins, color=NAVY, edgecolor="white", linewidth=0.8)
+    med_d = float(norm_distances.median())
+    ax_dist.axvline(med_d, color=TEAL, linestyle="--", linewidth=1.8, label=f"Median: {med_d:.3f}")
+    ax_dist.set_xlabel("Normalized base-pair distance (D/L)", fontsize=11, fontweight="bold")
+    ax_dist.set_ylabel("RNA count", fontsize=11, fontweight="bold")
+    ax_dist.set_title(f"Normalized Distance (n = {n_ok:,})", fontsize=12, fontweight="bold", color=NAVY)
+    ax_dist.legend(frameon=False, fontsize=10)
+
+    f1_bins = np.linspace(0.0, 1.0, 21)
+    ax_f1.hist(f1_values, bins=f1_bins, color=TEAL, edgecolor="white", linewidth=0.8)
+    med_f1 = float(f1_values.median())
+    ax_f1.axvline(med_f1, color=NAVY, linestyle="--", linewidth=1.8, label=f"Median: {med_f1:.3f}")
+    ax_f1.set_xlim(0.0, 1.0)
+    ax_f1.set_xlabel("Annotated F1", fontsize=11, fontweight="bold")
+    ax_f1.set_ylabel("RNA count", fontsize=11, fontweight="bold")
+    ax_f1.set_title(f"Annotated F1 (n = {n_ok:,})", fontsize=12, fontweight="bold", color=NAVY)
+    ax_f1.legend(frameon=False, fontsize=10)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300, facecolor="white")
+    plt.close(fig)
+
+
+def run_profile(
+    data_path: Path,
+    out_dir: Path,
+    report_dir: Path,
+    folder=fold_mfe,
+) -> dict:
+    """Fold every curated RNA sequentially, compare with annotation, and save outputs."""
+    if not data_path.is_file():
+        raise FileNotFoundError(f"Curated parquet file not found: {data_path}")
+
+    dataset_sha256 = _sha256_file(data_path)
+    curated_df = pd.read_parquet(data_path)
+    _validate_curated_input(curated_df)
+
+    rows = []
+    failure_reasons: Counter[str] = Counter()
+    start_t = time.perf_counter()
+
+    for rna_id, seq, ann_ss in zip(
+        curated_df["rna_id"],
+        curated_df["sequence"],
+        curated_df["annotated_structure"],
+    ):
+        try:
+            pred = folder(seq)
+            ann_pairs = parse_pairs(ann_ss)
+            pred_pairs = parse_pairs(pred["structure"])
+            cmp_res = compare_pairs(ann_pairs, pred_pairs)
+            rows.append(
+                {
+                    "rna_id": rna_id,
+                    "reference_mfe_structure": pred["structure"],
+                    "reference_mfe_energy": float(pred["mfe"]),
+                    "annotated_distance": int(cmp_res["distance"]),
+                    "annotated_f1": float(cmp_res["f1"]),
+                    "fold_status": "ok",
+                    "error": None,
+                }
+            )
+        except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            failure_reasons[err_msg] += 1
+            rows.append(
+                {
+                    "rna_id": rna_id,
+                    "reference_mfe_structure": None,
+                    "reference_mfe_energy": None,
+                    "annotated_distance": None,
+                    "annotated_f1": None,
+                    "fold_status": "error",
+                    "error": err_msg,
+                }
+            )
+
+    runtime_seconds = time.perf_counter() - start_t
+    profile_df = pd.DataFrame(rows, columns=PROFILE_COLUMNS)
+    profile_df["annotated_distance"] = profile_df["annotated_distance"].astype("Int64")
+    profile_df["reference_mfe_energy"] = profile_df["reference_mfe_energy"].astype("float64")
+    profile_df["annotated_f1"] = profile_df["annotated_f1"].astype("float64")
+
+    ok_mask = profile_df["fold_status"] == "ok"
+    n_scheduled = int(len(profile_df))
+    n_ok = int(ok_mask.sum())
+    n_error = n_scheduled - n_ok
+    if n_ok == 0:
+        raise RuntimeError("Every reference fold failed; cannot complete profile task")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    profile_path = out_dir / "reference_folds.parquet"
+    profile_df.to_parquet(profile_path, index=False)
+
+    # Compute summary metrics directly from saved profile records.
+    saved_df = pd.read_parquet(profile_path)
+    ok_df = saved_df[saved_df["fold_status"] == "ok"]
+    ok_lengths = curated_df.loc[ok_df.index, "sequence"].str.len().astype(float)
+    norm_dist = ok_df["annotated_distance"].astype(float) / ok_lengths
+
+    n_all_dot = int((ok_df["reference_mfe_structure"].str.contains(r"^\.+$", regex=True)).sum())
+    n_paired = int(len(ok_df) - n_all_dot)
+    n_exact = int((ok_df["annotated_distance"] == 0).sum())
+
+    md = make_model()
+    summary = {
+        "input_dataset_sha256": dataset_sha256,
+        "viennarna_version": RNA.__version__,
+        "model_settings": {
+            "temperature": float(md.temperature),
+            "dangles": int(md.dangles),
+            "circ": int(md.circ),
+            "noGU": int(md.noGU),
+            "noLP": int(md.noLP),
+            "salt": float(md.salt) if hasattr(md, "salt") else None,
+        },
+        "n_scheduled": n_scheduled,
+        "n_ok": n_ok,
+        "n_error": n_error,
+        "n_all_dot_mfe": n_all_dot,
+        "n_paired_mfe": n_paired,
+        "n_exact_annotation_match": n_exact,
+        "exact_annotation_match_pct": float(100.0 * n_exact / n_ok),
+        "annotated_distance": compute_numeric_summary(ok_df["annotated_distance"]),
+        "normalized_distance": compute_numeric_summary(norm_dist),
+        "annotated_f1": compute_numeric_summary(ok_df["annotated_f1"]),
+        "reference_mfe_energy": compute_numeric_summary(ok_df["reference_mfe_energy"]),
+        "runtime_seconds": float(runtime_seconds),
+        "failure_reasons": dict(failure_reasons),
+    }
+
+    summary_path = report_dir / "reference_fold_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    figure_path = report_dir / "reference_agreement.png"
+    _plot_reference_agreement(norm_dist, ok_df["annotated_f1"], figure_path)
+
+    return {
+        "profile_path": str(profile_path),
+        "summary_path": str(summary_path),
+        "figure_path": str(figure_path),
+        "summary": summary,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run RiboMend reference folding benchmark tasks.")
+    parser.add_argument("--task", type=str, required=True, choices=["profile"], help="Benchmark task to run.")
+    parser.add_argument("--data", type=Path, required=True, help="Path to curated_rna.parquet.")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for processed files.")
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=Path("internal/experiment_logs/profiling"),
+        help="Directory for internal reference folding summary and plot.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        res = run_profile(args.data, args.out, args.report_dir)
+        s = res["summary"]
+        print(
+            f"Profiled {s['n_scheduled']} RNAs: ok={s['n_ok']}, error={s['n_error']}, "
+            f"all_dot={s['n_all_dot_mfe']}, runtime={s['runtime_seconds']:.2f}s"
+        )
+    except Exception as exc:
+        print(f"Error running profile task: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
