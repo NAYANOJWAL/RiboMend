@@ -1,0 +1,11 @@
+filter_name,n_before,n_removed,n_after
+missing_required_fields,28370,0,28370
+invalid_sequence_alphabet,28370,1004,27366
+unequal_annotation_lengths,27366,0,27366
+invalid_structure_syntax,27366,2633,24733
+invalid_pairs_or_unpaired,24733,17731,7002
+length_out_of_range,7002,1299,5703
+exact_duplicate,5703,0,5703
+conflicting_id,5703,0,5703
+conflicting_structure_for_sequence,5703,0,5703
+repeated_sequence_deduplication,5703,0,5703
