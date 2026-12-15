@@ -3,25 +3,36 @@
 from itertools import product
 import json
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import RNA
 
-from scripts.run_benchmark import main as benchmark_main, run_cases
+from scripts.generate_results import (
+    build_heatmap_matrix,
+    generate_sensitivity_results,
+    load_verified_sensitivity_batches,
+)
+from scripts.run_benchmark import main as benchmark_main, run_cases, run_sensitivity
 from src.mutation_analysis import (
     ALLOWED_ORDERED_PAIRS,
+    MUTATION_SCAN_COLUMNS,
     RECOVERY_CASE_COLUMNS,
     analyze_disruption,
     apply_mutations,
     assign_cohort_split,
     build_cases,
     compatibility_lower_bound,
+    compute_per_rna_scan_summary,
+    compute_sensitivity_aggregates,
     scan_mutations,
     select_initiating_mutations,
     summarize_scan,
     validate_and_join_profiles,
+    validate_scan_rows,
+    validate_split_manifest,
 )
 from src.structure_analysis import compare_pairs, fold_mfe, parse_pairs
 
@@ -430,3 +441,307 @@ def test_run_cases_cli_success_all_failure_and_join_errors(tmp_path, monkeypatch
     prof_df.iloc[:1].to_parquet(ref_path, index=False)
     with pytest.raises(ValueError, match="RNA ID mismatch"):
         run_cases(cur_path, tmp_path / "out_bad", tmp_path / "rep_bad")
+
+
+# --- Review corrections A-E tests ---
+
+
+def test_correction_a_frozen_case_protection_and_reuse(tmp_path):
+    s1, ss1, sa1 = _make_valid_rna(30, "A")
+    s2, ss2, sa2 = _make_valid_rna(34, "C")
+    rec_df = pd.DataFrame(
+        [
+            {"rna_id": "bpRNA_RFAM_1", "sequence": s1, "annotated_structure": ss1, "structural_annotation": sa1, "source_db": "RFAM"},
+            {"rna_id": "bpRNA_RFAM_2", "sequence": s2, "annotated_structure": ss2, "structural_annotation": sa2, "source_db": "RFAM"},
+        ]
+    )
+    prof_df = pd.DataFrame(
+        [
+            {"rna_id": "bpRNA_RFAM_1", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+            {"rna_id": "bpRNA_RFAM_2", "reference_mfe_structure": ss2, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+        ]
+    )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cur_path = data_dir / "curated_rna.parquet"
+    rec_df.to_parquet(cur_path, index=False)
+    prof_df.to_parquet(data_dir / "reference_folds.parquet", index=False)
+
+    out_dir = tmp_path / "out"
+    rep_dir = tmp_path / "rep"
+    res1 = run_cases(cur_path, out_dir, rep_dir)
+    assert res1["reused"] is False
+
+    # Reuse with zero new folds.
+    calls = 0
+
+    def fail_if_called(seq: str) -> dict:
+        nonlocal calls
+        calls += 1
+        return fold_mfe(seq)
+
+    res2 = run_cases(cur_path, out_dir, rep_dir, folder=fail_if_called)
+    assert res2["reused"] is True
+    assert calls == 0
+
+    # Tamper with initial_structure inside recovery_cases.parquet -> rejected with zero folds.
+    bad_cases = pd.read_parquet(out_dir / "recovery_cases.parquet")
+    bad_cases.loc[0, "initial_structure"] = "." * len(bad_cases.loc[0, "modified_sequence"])
+    bad_cases.to_parquet(out_dir / "recovery_cases.parquet", index=False)
+    with pytest.raises(ValueError, match="separate"):
+        run_cases(cur_path, out_dir, rep_dir, folder=fail_if_called)
+    assert calls == 0
+
+    # Missing provenance file -> rejected with zero folds.
+    (rep_dir / "case_setup_summary.json").unlink()
+    with pytest.raises(ValueError, match="Missing provenance"):
+        run_cases(cur_path, out_dir, rep_dir, folder=fail_if_called)
+    assert calls == 0
+
+    # Partial pair (only split_manifest exists) -> rejected with zero folds.
+    (out_dir / "recovery_cases.parquet").unlink()
+    with pytest.raises(ValueError, match="Incomplete"):
+        run_cases(cur_path, out_dir, rep_dir, folder=fail_if_called)
+    assert calls == 0
+
+
+def test_correction_b_seed_fold_attempt_and_cache_accounting():
+    s1, ss1, sa1 = _make_valid_rna(30, "A")
+    rec_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "sequence": s1, "annotated_structure": ss1, "structural_annotation": sa1, "source_db": "RFAM"}])
+    prof_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None}])
+    split_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "source_db": "RFAM", "length_bin": "30-60", "split": "development", "sequence_sha256": __import__("hashlib").sha256(s1.encode()).hexdigest()}])
+
+    (p_pos, p_alt), (u_pos, u_alt) = select_initiating_mutations("bpRNA_RFAM_1", s1, ss1)
+    scan_lookup = {
+        ("bpRNA_RFAM_1", p_pos + 1, p_alt): {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": 0.0},
+        ("bpRNA_RFAM_1", u_pos + 1, u_alt): {"fold_status": "error", "error": "cached scan error"},
+    }
+    # Paired reuses valid cache (0 attempts), unpaired hits failed cache (0 retries, setup_error!).
+    _, s_cached = build_cases(rec_df, prof_df, split_df, scan_lookup=scan_lookup, folder=lambda x: (_ for _ in ()).throw(AssertionError("should not fold")))
+    assert s_cached["reused_from_scan"] == 1
+    assert s_cached["cached_scan_failures"] == 1
+    assert s_cached["seed_fold_attempts"] == 0
+    assert s_cached["n_setup_ok"] == 1 and s_cached["n_setup_error"] == 1
+
+    # Without cache, failing folder still increments seed_fold_attempts and seed_fold_failures.
+    _, s_uncached = build_cases(rec_df, prof_df, split_df, folder=lambda x: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert s_uncached["seed_fold_attempts"] == 2
+    assert s_uncached["seed_fold_failures"] == 2
+    assert s_uncached["seed_fold_successes"] == 0
+
+
+def test_correction_c_and_e_profile_and_split_validation():
+    s1, ss1, sa1 = _make_valid_rna(30, "A")
+    s2, ss2, sa2 = _make_valid_rna(32, "C")
+    rec_df = pd.DataFrame(
+        [
+            {"rna_id": "bpRNA_RFAM_1", "sequence": s1, "annotated_structure": ss1, "source_db": "RFAM"},
+            {"rna_id": "bpRNA_RFAM_2", "sequence": s2, "annotated_structure": ss2, "source_db": "RFAM"},
+        ]
+    )
+    prof_ok = pd.DataFrame(
+        [
+            {"rna_id": "bpRNA_RFAM_1", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+            {"rna_id": "bpRNA_RFAM_2", "reference_mfe_structure": "." * 32, "reference_mfe_energy": 0.0, "annotated_distance": 8, "annotated_f1": 0.0, "fold_status": "ok", "error": None},
+        ]
+    )
+    joined, elig = validate_and_join_profiles(rec_df, prof_ok)
+    assert elig["n_eligible"] == 1 and elig["exclusions"]["all_dot_reference_mfe"] == 1
+
+    # Reject fractional distance (e.g. 0.5 or 8.5), boolean, out-of-range f1, non-null error on ok row.
+    bad_frac = prof_ok.copy()
+    bad_frac["annotated_distance"] = [0.5, 8.0]
+    with pytest.raises(ValueError, match="annotated_distance"):
+        validate_and_join_profiles(rec_df, bad_frac)
+
+    bad_err = prof_ok.copy()
+    bad_err.loc[0, "error"] = "stale error"
+    with pytest.raises(ValueError, match="non-null error"):
+        validate_and_join_profiles(rec_df, bad_err)
+
+    # Split manifest validation checks.
+    elig_df = joined[joined["recovery_eligible"]].reset_index(drop=True)
+    man, _ = assign_cohort_split(elig_df)
+    validate_split_manifest(man, elig_df)
+
+    bad_label = man.copy()
+    bad_label["split"] = "train"
+    with pytest.raises(ValueError, match="Invalid split labels"):
+        validate_split_manifest(bad_label, elig_df)
+
+    bad_hash = man.copy()
+    bad_hash["sequence_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        validate_split_manifest(bad_hash, elig_df)
+
+
+def test_correction_d_scan_validation_rejects_missing_duplicate_and_bad_rows():
+    seq, ss, sa = _make_valid_rna(30, "A")
+    rows = scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, structural_annotation=sa, folder=lambda s: {"structure": "." * 30, "mfe": 0.0})
+    validated = validate_scan_rows(rows, seq, ss, rna_id="r1", structural_annotation=sa)
+    assert len(validated) == 90
+
+    # Missing row must raise instead of inferring n_failed = expected - n_success.
+    with pytest.raises(ValueError, match="Expected 90"):
+        validate_scan_rows(rows[:-1], seq, ss, rna_id="r1", structural_annotation=sa)
+    with pytest.raises(ValueError, match="Expected 90"):
+        summarize_scan(rows[:-1], length=30)
+
+    # Duplicate key replacing another key must raise.
+    dup_rows = rows[:-1] + [dict(rows[0])]
+    with pytest.raises(ValueError, match="Duplicate scan key"):
+        validate_scan_rows(dup_rows, seq, ss, rna_id="r1", structural_annotation=sa)
+
+    # Failed row with non-null distance must raise.
+    bad_err = [dict(r) for r in rows]
+    bad_err[0].update({"fold_status": "error", "error": "fail", "mutated_structure": None, "mutated_mfe": None, "f1": None, "delta_mfe": None})
+    with pytest.raises(ValueError, match="non-null measurements"):
+        validate_scan_rows(bad_err, seq, ss, rna_id="r1", structural_annotation=sa)
+
+
+# --- Sensitivity batch runner, aggregation, and heatmap tests ---
+
+
+def test_sensitivity_batch_runner_resume_quarantine_and_workers(tmp_path):
+    s1, ss1, sa1 = _make_valid_rna(30, "A")
+    s2, ss2, sa2 = _make_valid_rna(34, "C")
+    s3, ss3, sa3 = _make_valid_rna(38, "G")
+    s4, ss4, sa4 = _make_valid_rna(31, "U")  # failed reference -> excluded cleanly
+
+    rec_df = pd.DataFrame(
+        [
+            {"rna_id": "rna_1", "sequence": s1, "annotated_structure": ss1, "structural_annotation": sa1, "source_db": "RFAM"},
+            {"rna_id": "rna_2", "sequence": s2, "annotated_structure": ss2, "structural_annotation": sa2, "source_db": "CRW"},
+            {"rna_id": "rna_3", "sequence": s3, "annotated_structure": ss3, "structural_annotation": sa3, "source_db": "RFAM"},
+            {"rna_id": "rna_4", "sequence": s4, "annotated_structure": ss4, "structural_annotation": sa4, "source_db": "RFAM"},
+        ]
+    )
+    prof_df = pd.DataFrame(
+        [
+            {"rna_id": "rna_1", "reference_mfe_structure": "." * 30, "reference_mfe_energy": 0.0, "annotated_distance": 8, "annotated_f1": 0.0, "fold_status": "ok", "error": None},
+            {"rna_id": "rna_2", "reference_mfe_structure": ss2, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+            {"rna_id": "rna_3", "reference_mfe_structure": ss3, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+            {"rna_id": "rna_4", "reference_mfe_structure": None, "reference_mfe_energy": None, "annotated_distance": None, "annotated_f1": None, "fold_status": "error", "error": "ref err"},
+        ]
+    )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cur_path = data_dir / "curated_rna.parquet"
+    rec_df.to_parquet(cur_path, index=False)
+    prof_df.to_parquet(data_dir / "reference_folds.parquet", index=False)
+
+    out1 = tmp_path / "out1"
+    run1 = tmp_path / "run1"
+
+    # Invalid arguments rejected.
+    with pytest.raises(ValueError):
+        run_sensitivity(cur_path, out1, run1, workers=0)
+    with pytest.raises(ValueError):
+        run_sensitivity(cur_path, out1, run1, batch_size=0)
+    with pytest.raises(ValueError):
+        run_sensitivity(cur_path, out1, run1, batch_size=2, batch_index=5)
+
+    # Run only batch 0 (2 RNAs) using fake folder.
+    fold_calls = 0
+
+    def fake_folder(seq: str) -> dict:
+        nonlocal fold_calls
+        fold_calls += 1
+        if len(seq) == 30 and seq[0] == "A":
+            raise RuntimeError("mut fail")
+        return {"structure": "." * len(seq), "mfe": 0.0}
+
+    r_b0 = run_sensitivity(cur_path, out1, run1, workers=1, batch_size=2, batch_index=0, folder=fake_folder)
+    assert r_b0["n_batches"] == 2
+    assert r_b0["completed_batches"] == 1
+    assert r_b0["excluded_failed_reference_rnas"] == ["rna_4"]
+    calls_after_b0 = fold_calls
+    assert calls_after_b0 == 3 * (30 + 34)
+
+    # Aggregation must fail on incomplete scan (missing batch 1).
+    with pytest.raises(ValueError, match="Incomplete"):
+        load_verified_sensitivity_batches(cur_path, run1, data_dir=out1)
+
+    # Resume remaining batches: batch 0 skipped with 0 folds, only batch 1 (38 nt -> 114 folds) runs!
+    r_res = run_sensitivity(cur_path, out1, run1, workers=1, batch_size=2, resume=True, folder=fake_folder)
+    assert r_res["skipped_batches"] == 1 and r_res["completed_batches"] == 1
+    assert fold_calls - calls_after_b0 == 3 * 38
+
+    # Quarantine orphan batch (delete completion metadata for batch 0 -> quarantined & cleanly rerun).
+    (run1 / "batches" / "batch_0000.json").unlink()
+    r_q = run_sensitivity(cur_path, out1, run1, workers=1, batch_size=2, resume=True, folder=fake_folder)
+    assert len(r_q["quarantined"]) == 1 and r_q["completed_batches"] == 1 and r_q["skipped_batches"] == 1
+    assert (run1 / "quarantine_log.json").is_file()
+
+    # Corrupted parquet triggers explicit error on resume.
+    pq_b1 = out1 / "mutation_scan.parquet" / "batch_0001.parquet"
+    df_b1 = pd.read_parquet(pq_b1)
+    df_b1.iloc[:5].to_parquet(pq_b1, index=False)
+    with pytest.raises(ValueError, match="Corrupted batch"):
+        run_sensitivity(cur_path, out1, run1, workers=1, batch_size=2, resume=True, folder=fake_folder)
+
+    # Real CPU smoke test: 1 worker vs 2 workers yield identical scientific rows.
+    out_w1, run_w1 = tmp_path / "out_w1", tmp_path / "run_w1"
+    out_w2, run_w2 = tmp_path / "out_w2", tmp_path / "run_w2"
+    run_sensitivity(cur_path, out_w1, run_w1, workers=1, batch_size=2)
+    run_sensitivity(cur_path, out_w2, run_w2, workers=2, batch_size=2)
+    df_w1 = pd.concat([pd.read_parquet(p) for p in sorted((out_w1 / "mutation_scan.parquet").glob("*.parquet"))], ignore_index=True)
+    df_w2 = pd.concat([pd.read_parquet(p) for p in sorted((out_w2 / "mutation_scan.parquet").glob("*.parquet"))], ignore_index=True)
+    pd.testing.assert_frame_equal(df_w1, df_w2)
+
+    # Test aggregation + figure generation on real smoke scan output.
+    agg_res = generate_sensitivity_results(cur_path, run_w1, out_w1, tmp_path / "res")
+    assert agg_res["n_rows"] == 3 * (30 + 34 + 38)
+    assert (tmp_path / "res" / "mutation_impact_summary.csv").is_file()
+    assert (tmp_path / "res" / "figures" / "mutation_sensitivity.png").is_file()
+
+    # Test all-failure batch schema preserves Arrow types.
+    out_err, run_err = tmp_path / "out_err", tmp_path / "run_err"
+    run_sensitivity(cur_path, out_err, run_err, workers=1, batch_size=5, folder=lambda s: (_ for _ in ()).throw(RuntimeError("all fail")))
+    schema = pq.ParquetFile(out_err / "mutation_scan.parquet" / "batch_0000.parquet").schema_arrow
+    assert pa.types.is_string(schema.field("mutated_structure").type)
+    assert pa.types.is_int64(schema.field("distance").type)
+    assert pa.types.is_float64(schema.field("mutated_mfe").type)
+
+
+def test_per_rna_macro_micro_weighting_and_heatmap_masking():
+    # Hand-calculated weighting: RNA A (len 30, 1 valid mut D=3 -> D/L=0.1) & RNA B (len 40, 3 valid muts D=0 -> D/L=0.0).
+    # Micro mean D/L = (0.1 + 0 + 0 + 0) / 4 = 0.025; Macro mean D/L = (0.1 + 0.0) / 2 = 0.05!
+    s1, ss1, sa1 = _make_valid_rna(30, "A")
+    s2, ss2, sa2 = _make_valid_rna(40, "C")
+    cur_df = pd.DataFrame(
+        [
+            {"rna_id": "A", "sequence": s1, "annotated_structure": ss1, "source_db": "RFAM"},
+            {"rna_id": "B", "sequence": s2, "annotated_structure": ss2, "source_db": "RFAM"},
+        ]
+    )
+    prof_df = pd.DataFrame(
+        [
+            {"rna_id": "A", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+            {"rna_id": "B", "reference_mfe_structure": ss2, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None},
+        ]
+    )
+    scan_df = pd.DataFrame(
+        [
+            {"rna_id": "A", "position": 1, "ref_base": "G", "alt_base": "A", "paired_in_mfe": True, "region_label": "S", "mutated_structure": "." * 30, "mutated_mfe": 0.0, "distance": 3, "f1": 0.0, "delta_mfe": 4.0, "fold_status": "ok", "error": None},
+            {"rna_id": "A", "position": 13, "ref_base": "A", "alt_base": "C", "paired_in_mfe": False, "region_label": "E", "mutated_structure": None, "mutated_mfe": None, "distance": None, "f1": None, "delta_mfe": None, "fold_status": "error", "error": "fail"},
+            {"rna_id": "B", "position": 1, "ref_base": "G", "alt_base": "A", "paired_in_mfe": True, "region_label": "S", "mutated_structure": ss2, "mutated_mfe": -4.0, "distance": 0, "f1": 1.0, "delta_mfe": 0.0, "fold_status": "ok", "error": None},
+            {"rna_id": "B", "position": 2, "ref_base": "G", "alt_base": "U", "paired_in_mfe": True, "region_label": "S", "mutated_structure": ss2, "mutated_mfe": -4.0, "distance": 0, "f1": 1.0, "delta_mfe": 0.0, "fold_status": "ok", "error": None},
+            {"rna_id": "B", "position": 25, "ref_base": "C", "alt_base": "A", "paired_in_mfe": False, "region_label": "E", "mutated_structure": ss2, "mutated_mfe": -4.0, "distance": 0, "f1": 1.0, "delta_mfe": 0.0, "fold_status": "ok", "error": None},
+        ]
+    )
+    per_rna, counts = compute_per_rna_scan_summary(scan_df, cur_df, prof_df)
+    assert counts == {"both_valid_groups": 1, "paired_only": 1, "unpaired_only": 0, "neither": 0}
+    summary_df, details = compute_sensitivity_aggregates(scan_df, per_rna, cur_df, bootstrap_reps=100)
+    assert details["overall_micro"]["mean_norm_distance"] == pytest.approx(0.025)
+    assert details["overall_macro"]["mean_norm_distance"] == pytest.approx(0.05)
+    assert details["within_rna_paired_effect"]["n_rnas_both_groups"] == 1
+    assert details["within_rna_paired_effect"]["ci_95_low"] is None  # N=1 insufficient for CI
+
+    # Heatmap indexing and masking check: pos 1 ref='G', mut A->3/30=0.1, pos 13 ref='A', mut C->failed!
+    mat, orig_m, fail_m = build_heatmap_matrix(scan_df[scan_df["rna_id"] == "A"], s1)
+    assert mat.shape == (4, 30)
+    assert orig_m[2, 0] == True and fail_m[2, 0] == False  # pos 1 G is original
+    assert mat[0, 0] == pytest.approx(3 / 30)  # pos 1 alt A
+    assert fail_m[1, 12] == True and np.isnan(mat[1, 12])  # pos 13 alt C failed -> NaN + fail_mask
+

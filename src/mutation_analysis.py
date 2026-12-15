@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.config import CASE_SEED, EDIT_BUDGETS, SPLIT_SEED, VALID_BASES, VALID_PAIRS
+from src.config import CASE_SEED, EDIT_BUDGETS, SEED, SPLIT_SEED, VALID_BASES, VALID_PAIRS
 from src.dataset_processing import KNOWN_REGION_LABELS
 from src.structure_analysis import (
     _validate_pairs,
@@ -21,6 +21,22 @@ from src.structure_analysis import (
 )
 
 ALLOWED_ORDERED_PAIRS = ("AU", "UA", "CG", "GC", "GU", "UG")
+
+MUTATION_SCAN_COLUMNS = [
+    "rna_id",
+    "position",
+    "ref_base",
+    "alt_base",
+    "paired_in_mfe",
+    "region_label",
+    "mutated_structure",
+    "mutated_mfe",
+    "distance",
+    "f1",
+    "delta_mfe",
+    "fold_status",
+    "error",
+]
 
 RECOVERY_CASE_COLUMNS = [
     "case_id",
@@ -181,14 +197,180 @@ def scan_mutations(
     return rows
 
 
-def summarize_scan(scan_rows: list[dict[str, Any]], length: int | None = None) -> dict[str, Any]:
-    """Summarize per-RNA mutation scan outcomes over valid folds."""
-    expected = len(scan_rows) if length is None else 3 * length
-    seq_len = length if length is not None else (len(scan_rows) // 3 if scan_rows else 0)
-    ok_rows = [r for r in scan_rows if r.get("fold_status") == "ok"]
-    n_success = len(ok_rows)
-    n_failed = expected - n_success
+def _is_finite_real(value: Any) -> bool:
+    return (
+        value is not None
+        and not pd.isna(value)
+        and not isinstance(value, (bool, str, bytes))
+        and isinstance(value, numbers.Real)
+        and math.isfinite(float(value))
+    )
 
+
+def _is_integral_real(value: Any) -> bool:
+    return _is_finite_real(value) and float(value).is_integer()
+
+
+def _normalize_optional(value: Any) -> Any:
+    return None if (value is None or pd.isna(value)) else value
+
+
+def validate_scan_rows(
+    scan_rows: list[dict[str, Any]] | pd.DataFrame,
+    sequence: str,
+    reference_structure: str,
+    *,
+    rna_id: str | None = None,
+    structural_annotation: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate completeness, keys, labels, structures, and metrics for one RNA's 3L scan."""
+    _validate_sequence(sequence)
+    if not isinstance(reference_structure, str) or len(reference_structure) != len(sequence):
+        raise ValueError("reference_structure length mismatch")
+    ref_pairs = parse_pairs(reference_structure)
+    _validate_pairs(sequence, ref_pairs)
+    paired_sites = {i for i, _ in ref_pairs} | {j for _, j in ref_pairs}
+    use_sa = isinstance(structural_annotation, str) and len(structural_annotation) == len(sequence)
+
+    if isinstance(scan_rows, pd.DataFrame):
+        missing_cols = set(MUTATION_SCAN_COLUMNS) - set(scan_rows.columns)
+        if missing_cols:
+            raise ValueError(f"Scan rows missing columns: {sorted(missing_cols)}")
+        rows = scan_rows.to_dict(orient="records")
+    else:
+        rows = list(scan_rows)
+
+    seq_len = len(sequence)
+    if len(rows) != 3 * seq_len:
+        raise ValueError(f"Expected {3 * seq_len} scan rows for {rna_id}, got {len(rows)}")
+
+    expected_keys = {
+        (rna_id, pos0 + 1, alt)
+        for pos0, ref in enumerate(sequence)
+        for alt in ("A", "C", "G", "U")
+        if alt != ref
+    }
+    seen_keys: set[tuple[str | None, int, str]] = set()
+    normalized_rows: list[dict[str, Any]] = []
+
+    for row in rows:
+        missing_keys = set(MUTATION_SCAN_COLUMNS) - set(row.keys())
+        if missing_keys:
+            raise ValueError(f"Scan row missing fields: {sorted(missing_keys)}")
+
+        row_id = _normalize_optional(row["rna_id"])
+        if row_id != rna_id:
+            raise ValueError(f"Unexpected rna_id {row_id!r}, expected {rna_id!r}")
+
+        pos_raw = row["position"]
+        if not _is_integral(pos_raw):
+            raise ValueError(f"Invalid scan position {pos_raw!r}")
+        pos = int(pos_raw)
+        if not (1 <= pos <= seq_len):
+            raise ValueError(f"Scan position {pos} out of range [1, {seq_len}]")
+
+        expected_ref = sequence[pos - 1]
+        if row["ref_base"] != expected_ref:
+            raise ValueError(f"Invalid ref_base {row['ref_base']!r} at pos {pos}, expected {expected_ref!r}")
+        alt = row["alt_base"]
+        if not isinstance(alt, str) or len(alt) != 1 or alt not in VALID_BASES or alt == expected_ref:
+            raise ValueError(f"Invalid alt_base {alt!r} at pos {pos}")
+
+        key = (row_id, pos, alt)
+        if key in seen_keys:
+            raise ValueError(f"Duplicate scan key {key}")
+        seen_keys.add(key)
+
+        paired = row["paired_in_mfe"]
+        if not isinstance(paired, (bool, np.bool_)) or bool(paired) != ((pos - 1) in paired_sites):
+            raise ValueError(f"Invalid paired_in_mfe at pos {pos}")
+
+        expected_label = (
+            structural_annotation[pos - 1]
+            if use_sa and structural_annotation[pos - 1] in KNOWN_REGION_LABELS
+            else "unknown"
+        )
+        if row["region_label"] != expected_label:
+            raise ValueError(f"Invalid region_label {row['region_label']!r} at pos {pos}")
+
+        status = row["fold_status"]
+        mut_ss = _normalize_optional(row["mutated_structure"])
+        mut_mfe = _normalize_optional(row["mutated_mfe"])
+        dist = _normalize_optional(row["distance"])
+        f1_val = _normalize_optional(row["f1"])
+        delta_val = _normalize_optional(row["delta_mfe"])
+        err_val = _normalize_optional(row["error"])
+
+        if status == "ok":
+            if err_val is not None:
+                raise ValueError(f"Successful scan row has non-null error at {key}")
+            mutant_seq = apply_mutations(sequence, [(pos - 1, alt)])
+            mut_pairs, _ = _validate_fold_result(mutant_seq, mut_ss, mut_mfe)
+            if not _is_finite_real(delta_val):
+                raise ValueError(f"Non-finite delta_mfe at {key}")
+            cmp_res = compare_pairs(ref_pairs, mut_pairs)
+            if not _is_integral_real(dist) or int(float(dist)) != cmp_res["distance"]:
+                raise ValueError(f"Invalid distance {dist!r} at {key}")
+            if not _is_finite_real(f1_val) or abs(float(f1_val) - cmp_res["f1"]) > 1e-12:
+                raise ValueError(f"Invalid f1 {f1_val!r} at {key}")
+        elif status == "error":
+            if not isinstance(err_val, str) or not err_val.strip():
+                raise ValueError(f"Failed scan row missing error reason at {key}")
+            if any(v is not None for v in (mut_ss, mut_mfe, dist, f1_val, delta_val)):
+                raise ValueError(f"Failed scan row has non-null measurements at {key}")
+        else:
+            raise ValueError(f"Unsupported fold_status {status!r} at {key}")
+
+        normalized_rows.append(dict(row))
+
+    if seen_keys != expected_keys:
+        raise ValueError(f"Scan key mismatch for {rna_id}: missing={len(expected_keys - seen_keys)}")
+    return normalized_rows
+
+
+def summarize_scan(
+    scan_rows: list[dict[str, Any]] | pd.DataFrame,
+    length: int | None = None,
+    *,
+    sequence: str | None = None,
+    reference_structure: str | None = None,
+    rna_id: str | None = None,
+    structural_annotation: str | None = None,
+) -> dict[str, Any]:
+    """Summarize per-RNA mutation scan outcomes over explicit valid and failed rows."""
+    if sequence is not None and reference_structure is not None:
+        rows = validate_scan_rows(
+            scan_rows,
+            sequence,
+            reference_structure,
+            rna_id=rna_id,
+            structural_annotation=structural_annotation,
+        )
+        seq_len = len(sequence)
+        expected = 3 * seq_len
+    else:
+        rows = scan_rows.to_dict(orient="records") if isinstance(scan_rows, pd.DataFrame) else list(scan_rows)
+        seq_len = length if length is not None else (len(rows) // 3 if rows else 0)
+        expected = 3 * seq_len if length is not None else len(rows)
+        if len(rows) != expected:
+            raise ValueError(f"Expected {expected} scan rows, got {len(rows)}")
+        if rows and "position" in rows[0] and "alt_base" in rows[0]:
+            keys = {(_normalize_optional(r.get("rna_id")), int(r["position"]), r["alt_base"]) for r in rows}
+            if len(keys) != len(rows):
+                raise ValueError("Duplicate scan keys detected")
+
+    ok_rows = []
+    n_failed = 0
+    for r in rows:
+        status = r.get("fold_status")
+        if status == "ok":
+            ok_rows.append(r)
+        elif status == "error":
+            n_failed += 1
+        else:
+            raise ValueError(f"Unsupported fold_status {status!r}")
+
+    n_success = len(ok_rows)
     if n_success == 0 or seq_len <= 0:
         return {
             "expected_attempts": expected,
@@ -200,7 +382,7 @@ def summarize_scan(scan_rows: list[dict[str, Any]], length: int | None = None) -
             "median_norm_distance": None,
         }
 
-    n_disruptive = sum(1 for r in ok_rows if r["distance"] > 0)
+    n_disruptive = sum(1 for r in ok_rows if int(r["distance"]) > 0)
     norm_distances = [float(r["distance"]) / seq_len for r in ok_rows]
     return {
         "expected_attempts": expected,
@@ -231,10 +413,10 @@ def validate_and_join_profiles(records: pd.DataFrame, profiles: pd.DataFrame) ->
         raise ValueError(f"Profiles missing columns: {sorted(req_prof - set(profiles.columns))}")
     if records.empty or profiles.empty:
         raise ValueError("Records and profiles must be non-empty")
-    if records["rna_id"].isna().any() or not records["rna_id"].is_unique:
-        raise ValueError("Curated records have missing or duplicate rna_id")
-    if profiles["rna_id"].isna().any() or not profiles["rna_id"].is_unique:
-        raise ValueError("Profiles have missing or duplicate rna_id")
+    if any(not isinstance(r, str) or not r.strip() for r in records["rna_id"]) or not records["rna_id"].is_unique:
+        raise ValueError("Curated records have missing, blank, or duplicate rna_id")
+    if any(not isinstance(r, str) or not r.strip() for r in profiles["rna_id"]) or not profiles["rna_id"].is_unique:
+        raise ValueError("Profiles have missing, blank, or duplicate rna_id")
     if not records["sequence"].is_unique:
         raise ValueError("Curated records contain duplicate sequences")
 
@@ -271,13 +453,17 @@ def validate_and_join_profiles(records: pd.DataFrame, profiles: pd.DataFrame) ->
 
         status = row["fold_status"]
         if status == "ok":
+            if not pd.isna(row["error"]):
+                raise ValueError(f"Successful profile has non-null error for {row['rna_id']}")
             pred_ss = row["reference_mfe_structure"]
             pred_pairs, _ = _validate_fold_result(seq, pred_ss, row["reference_mfe_energy"])
             cmp_res = compare_pairs(ann_pairs, pred_pairs)
-            if pd.isna(row["annotated_distance"]) or int(row["annotated_distance"]) != cmp_res["distance"]:
-                raise ValueError(f"annotated_distance mismatch for {row['rna_id']}")
-            if pd.isna(row["annotated_f1"]) or abs(float(row["annotated_f1"]) - cmp_res["f1"]) > 1e-12:
-                raise ValueError(f"annotated_f1 mismatch for {row['rna_id']}")
+            dist_val = row["annotated_distance"]
+            if not _is_integral_real(dist_val) or int(float(dist_val)) != cmp_res["distance"]:
+                raise ValueError(f"annotated_distance invalid or mismatch for {row['rna_id']}")
+            f1_val = row["annotated_f1"]
+            if not _is_finite_real(f1_val) or not (0.0 <= float(f1_val) <= 1.0) or abs(float(f1_val) - cmp_res["f1"]) > 1e-12:
+                raise ValueError(f"annotated_f1 invalid or mismatch for {row['rna_id']}")
 
             paired_sites = {i for i, _ in pred_pairs} | {j for _, j in pred_pairs}
             if not pred_pairs:
@@ -406,6 +592,61 @@ def assign_cohort_split(eligible_df: pd.DataFrame, split_seed: int = SPLIT_SEED)
     return manifest_df, summary
 
 
+def validate_split_manifest(manifest_df: pd.DataFrame, eligible_df: pd.DataFrame) -> pd.DataFrame:
+    """Validate split manifest completeness, labels, sequence hashes, strata, and disjointness."""
+    req = {"rna_id", "source_db", "length_bin", "split", "sequence_sha256"}
+    if req - set(manifest_df.columns):
+        raise ValueError(f"Split manifest missing columns: {sorted(req - set(manifest_df.columns))}")
+    if any(not isinstance(r, str) or not r.strip() for r in manifest_df["rna_id"]) or not manifest_df["rna_id"].is_unique:
+        raise ValueError("Split manifest has missing, blank, or duplicate rna_id")
+
+    elig_ids = set(eligible_df["rna_id"])
+    man_ids = set(manifest_df["rna_id"])
+    if man_ids != elig_ids:
+        raise ValueError(
+            f"Split manifest RNA ID mismatch: missing={len(elig_ids - man_ids)}, extra={len(man_ids - elig_ids)}"
+        )
+
+    splits = set(manifest_df["split"])
+    if not splits.issubset({"development", "evaluation"}):
+        raise ValueError(f"Invalid split labels: {sorted(splits - {'development', 'evaluation'})}")
+
+    elig_src = (
+        eligible_df["source_db"].fillna("unknown").astype(str)
+        if "source_db" in eligible_df.columns
+        else pd.Series(["unknown"] * len(eligible_df))
+    )
+    expected_map = {
+        rid: (
+            src,
+            length_bin_label(len(seq)),
+            hashlib.sha256(seq.encode("ascii")).hexdigest(),
+        )
+        for rid, src, seq in zip(eligible_df["rna_id"], elig_src, eligible_df["sequence"])
+    }
+
+    for rid, src, lbin, shash in zip(
+        manifest_df["rna_id"],
+        manifest_df["source_db"],
+        manifest_df["length_bin"],
+        manifest_df["sequence_sha256"],
+    ):
+        exp_src, exp_bin, exp_hash = expected_map[rid]
+        if str(src) != exp_src or str(lbin) != exp_bin or str(shash) != exp_hash:
+            raise ValueError(f"Split manifest metadata mismatch for {rid}")
+
+    dev_mask = manifest_df["split"] == "development"
+    dev_ids = set(manifest_df.loc[dev_mask, "rna_id"])
+    eval_ids = set(manifest_df.loc[~dev_mask, "rna_id"])
+    if not dev_ids.isdisjoint(eval_ids):
+        raise ValueError("Development and evaluation splits share RNA IDs")
+    dev_hashes = set(manifest_df.loc[dev_mask, "sequence_sha256"])
+    eval_hashes = set(manifest_df.loc[~dev_mask, "sequence_sha256"])
+    if not dev_hashes.isdisjoint(eval_hashes):
+        raise ValueError("Development and evaluation splits share sequence hashes")
+    return manifest_df
+
+
 def select_initiating_mutations(
     rna_id: str,
     sequence: str,
@@ -448,6 +689,7 @@ def build_cases(
     eligible = joined[joined["recovery_eligible"]].sort_values("rna_id").reset_index(drop=True)
 
     if isinstance(split, pd.DataFrame):
+        validate_split_manifest(split, eligible)
         split_map = dict(zip(split["rna_id"], split["split"]))
     else:
         split_map = dict(split)
@@ -495,7 +737,10 @@ def build_cases(
     case_rows: list[dict[str, Any]] = []
     failure_reasons: dict[str, str] = {}
     reused_from_scan = 0
-    folded_seeds = 0
+    cached_scan_failures = 0
+    seed_fold_attempts = 0
+    seed_fold_successes = 0
+    seed_fold_failures = 0
 
     for item in schedule:
         target_pairs = parse_pairs(item["target_structure"])
@@ -504,15 +749,24 @@ def build_cases(
         cached = scan_lookup.get(scan_key) if scan_lookup else None
 
         try:
-            if cached is not None and cached.get("fold_status") == "ok":
-                seed_ss = cached["mutated_structure"]
-                seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, cached["mutated_mfe"])
-                reused_from_scan += 1
+            if cached is not None:
+                if cached.get("fold_status") == "ok":
+                    seed_ss = cached["mutated_structure"]
+                    seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, cached["mutated_mfe"])
+                    reused_from_scan += 1
+                else:
+                    cached_scan_failures += 1
+                    raise RuntimeError(cached.get("error") or "cached scan fold failed")
             else:
-                folded = fold_fn(mod_seq)
-                seed_ss = folded["structure"]
-                seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, folded["mfe"])
-                folded_seeds += 1
+                seed_fold_attempts += 1
+                try:
+                    folded = fold_fn(mod_seq)
+                    seed_ss = folded["structure"]
+                    seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, folded["mfe"])
+                    seed_fold_successes += 1
+                except Exception:
+                    seed_fold_failures += 1
+                    raise
 
             cmp_res = compare_pairs(target_pairs, seed_pairs)
             case_rows.append(
@@ -600,7 +854,11 @@ def build_cases(
         "n_already_matches": n_already_matches,
         "n_needs_recovery": n_needs_recovery,
         "reused_from_scan": reused_from_scan,
-        "folded_seeds": folded_seeds,
+        "cached_scan_failures": cached_scan_failures,
+        "seed_fold_attempts": seed_fold_attempts,
+        "seed_fold_successes": seed_fold_successes,
+        "seed_fold_failures": seed_fold_failures,
+        "folded_seeds": seed_fold_attempts,
         "failure_reasons": failure_reasons,
     }
     return cases_df, setup_summary
@@ -713,3 +971,286 @@ def compatibility_lower_bound(
         "reason": "compatibility_feasible",
         "blocked_pair": None,
     }
+
+
+def _agg_mutation_group(df: pd.DataFrame, len_col: str = "length") -> dict[str, Any]:
+    """Compute micro counts and normalized distance stats for a subset of scan rows."""
+    n_expected = int(len(df))
+    ok = df[df["fold_status"] == "ok"]
+    n_valid = int(len(ok))
+    n_failed = n_expected - n_valid
+    n_rnas = int(df["rna_id"].nunique()) if n_expected > 0 else 0
+    if n_valid == 0:
+        return {
+            "n_rnas": n_rnas,
+            "n_expected": n_expected,
+            "n_valid": 0,
+            "n_failed": n_failed,
+            "n_disruptive": 0,
+            "fraction_disruptive": None,
+            "mean_norm_distance": None,
+            "median_norm_distance": None,
+        }
+    dist_arr = ok["distance"].to_numpy(dtype=float)
+    norm_d = dist_arr / ok[len_col].to_numpy(dtype=float)
+    n_disruptive = int((dist_arr > 0).sum())
+    return {
+        "n_rnas": n_rnas,
+        "n_expected": n_expected,
+        "n_valid": n_valid,
+        "n_failed": n_failed,
+        "n_disruptive": n_disruptive,
+        "fraction_disruptive": float(n_disruptive / n_valid),
+        "mean_norm_distance": float(np.mean(norm_d)),
+        "median_norm_distance": float(np.median(norm_d)),
+    }
+
+
+def compute_per_rna_scan_summary(
+    scan_df: pd.DataFrame,
+    curated_df: pd.DataFrame,
+    profiles_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Compute per-RNA mutation sensitivity summary preserving all reference RNAs."""
+    meta = curated_df[["rna_id", "sequence", "source_db"]].merge(
+        profiles_df[["rna_id", "fold_status"]], on="rna_id", how="inner", validate="one_to_one"
+    )
+    meta["length"] = meta["sequence"].str.len().astype(int)
+    meta = meta.sort_values("rna_id").reset_index(drop=True)
+
+    grouped_scan: dict[str, pd.DataFrame] = (
+        {rid: grp for rid, grp in scan_df.groupby("rna_id", sort=False)} if not scan_df.empty else {}
+    )
+
+    rows = []
+    group_counts = {"both_valid_groups": 0, "paired_only": 0, "unpaired_only": 0, "neither": 0}
+    for rid, seq_len, src_db, ref_status in zip(
+        meta["rna_id"], meta["length"], meta["source_db"], meta["fold_status"]
+    ):
+        sub = grouped_scan.get(rid)
+        if sub is None or ref_status != "ok":
+            group_counts["neither"] += 1
+            rows.append(
+                {
+                    "rna_id": rid,
+                    "length": int(seq_len),
+                    "source_db": str(src_db),
+                    "reference_fold_status": str(ref_status),
+                    "expected_attempts": 0,
+                    "n_success": 0,
+                    "n_failed": 0,
+                    "n_disruptive": 0,
+                    "fraction_disruptive": None,
+                    "mean_norm_distance": None,
+                    "median_norm_distance": None,
+                    "paired_expected": 0,
+                    "paired_valid": 0,
+                    "paired_error": 0,
+                    "paired_mean_norm_distance": None,
+                    "unpaired_expected": 0,
+                    "unpaired_valid": 0,
+                    "unpaired_error": 0,
+                    "unpaired_mean_norm_distance": None,
+                    "within_rna_diff": None,
+                }
+            )
+            continue
+
+        sub = sub.assign(length=int(seq_len))
+        overall = _agg_mutation_group(sub)
+        p_stats = _agg_mutation_group(sub[sub["paired_in_mfe"]])
+        u_stats = _agg_mutation_group(sub[~sub["paired_in_mfe"]])
+
+        has_p = p_stats["n_valid"] > 0
+        has_u = u_stats["n_valid"] > 0
+        if has_p and has_u:
+            group_counts["both_valid_groups"] += 1
+            within_diff = float(p_stats["mean_norm_distance"] - u_stats["mean_norm_distance"])
+        elif has_p:
+            group_counts["paired_only"] += 1
+            within_diff = None
+        elif has_u:
+            group_counts["unpaired_only"] += 1
+            within_diff = None
+        else:
+            group_counts["neither"] += 1
+            within_diff = None
+
+        rows.append(
+            {
+                "rna_id": rid,
+                "length": int(seq_len),
+                "source_db": str(src_db),
+                "reference_fold_status": str(ref_status),
+                "expected_attempts": overall["n_expected"],
+                "n_success": overall["n_valid"],
+                "n_failed": overall["n_failed"],
+                "n_disruptive": overall["n_disruptive"],
+                "fraction_disruptive": overall["fraction_disruptive"],
+                "mean_norm_distance": overall["mean_norm_distance"],
+                "median_norm_distance": overall["median_norm_distance"],
+                "paired_expected": p_stats["n_expected"],
+                "paired_valid": p_stats["n_valid"],
+                "paired_error": p_stats["n_failed"],
+                "paired_mean_norm_distance": p_stats["mean_norm_distance"],
+                "unpaired_expected": u_stats["n_expected"],
+                "unpaired_valid": u_stats["n_valid"],
+                "unpaired_error": u_stats["n_failed"],
+                "unpaired_mean_norm_distance": u_stats["mean_norm_distance"],
+                "within_rna_diff": within_diff,
+            }
+        )
+
+    return pd.DataFrame(rows), group_counts
+
+
+def compute_sensitivity_aggregates(
+    scan_df: pd.DataFrame,
+    per_rna_df: pd.DataFrame,
+    curated_df: pd.DataFrame,
+    *,
+    bootstrap_reps: int = 2000,
+    seed: int = SEED,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Compute public sensitivity summary CSV table and structured aggregate dictionary."""
+    len_map = dict(zip(curated_df["rna_id"], curated_df["sequence"].str.len().astype(int)))
+    work = scan_df.copy()
+    work["length"] = work["rna_id"].map(len_map)
+    work["length_bin"] = [length_bin_label(int(x)) for x in work["length"]]
+    work["substitution"] = work["ref_base"].astype(str) + "->" + work["alt_base"].astype(str)
+
+    csv_rows: list[dict[str, Any]] = []
+
+    def _add_row(section: str, group: str, stats: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
+        row = {
+            "section": section,
+            "group": group,
+            "n_rnas": stats.get("n_rnas"),
+            "n_expected": stats.get("n_expected"),
+            "n_valid": stats.get("n_valid"),
+            "n_failed": stats.get("n_failed"),
+            "n_disruptive": stats.get("n_disruptive"),
+            "fraction_disruptive": stats.get("fraction_disruptive"),
+            "mean_norm_distance": stats.get("mean_norm_distance"),
+            "median_norm_distance": stats.get("median_norm_distance"),
+            "paired_rna_count": None,
+            "paired_diff_mean": None,
+            "paired_diff_median": None,
+            "paired_diff_ci_low": None,
+            "paired_diff_ci_high": None,
+            "notes": "",
+        }
+        if extra:
+            row.update(extra)
+        csv_rows.append(row)
+
+    # 1. Overall micro and macro summaries.
+    overall_micro = _agg_mutation_group(work)
+    _add_row("overall", "micro_all_mutations", overall_micro, {"notes": "valid-mutation-weighted"})
+
+    valid_rnas = per_rna_df[per_rna_df["n_success"] > 0]
+    macro_summary = {
+        "n_rnas": int(len(valid_rnas)),
+        "n_expected": int(per_rna_df["expected_attempts"].sum()),
+        "n_valid": int(per_rna_df["n_success"].sum()),
+        "n_failed": int(per_rna_df["n_failed"].sum()),
+        "n_disruptive": int(per_rna_df["n_disruptive"].sum()),
+        "fraction_disruptive": float(valid_rnas["fraction_disruptive"].mean()) if len(valid_rnas) else None,
+        "mean_norm_distance": float(valid_rnas["mean_norm_distance"].mean()) if len(valid_rnas) else None,
+        "median_norm_distance": float(valid_rnas["mean_norm_distance"].median()) if len(valid_rnas) else None,
+    }
+    _add_row("overall", "macro_per_rna", macro_summary, {"notes": "equal-weight per RNA with >=1 valid fold"})
+
+    # 2. MFE paired vs unpaired and within-RNA paired comparison.
+    paired_stats = _agg_mutation_group(work[work["paired_in_mfe"]])
+    unpaired_stats = _agg_mutation_group(work[~work["paired_in_mfe"]])
+    _add_row("mfe_site_type", "paired_in_mfe", paired_stats, {"notes": "predicted MFE paired endpoints"})
+    _add_row("mfe_site_type", "unpaired_in_mfe", unpaired_stats, {"notes": "predicted MFE unpaired positions"})
+
+    both_df = per_rna_df.dropna(subset=["within_rna_diff"])
+    n_both = int(len(both_df))
+    if n_both > 0:
+        diffs = both_df["within_rna_diff"].to_numpy(dtype=float)
+        diff_mean = float(np.mean(diffs))
+        diff_median = float(np.median(diffs))
+        if n_both >= 2 and bootstrap_reps > 0:
+            rng = np.random.default_rng(seed)
+            boot_means = np.empty(bootstrap_reps, dtype=float)
+            for b in range(bootstrap_reps):
+                sample_idx = rng.integers(0, n_both, size=n_both)
+                boot_means[b] = diffs[sample_idx].mean()
+            ci_low, ci_high = (float(v) for v in np.percentile(boot_means, [2.5, 97.5]))
+            ci_note = f"{bootstrap_reps} RNA bootstrap replicates, seed={seed}"
+        else:
+            ci_low = ci_high = None
+            ci_note = "insufficient paired RNAs for bootstrap CI"
+    else:
+        diff_mean = diff_median = ci_low = ci_high = None
+        ci_note = "no RNAs with both paired and unpaired valid observations"
+
+    _add_row(
+        "mfe_site_type",
+        "within_rna_paired_minus_unpaired",
+        {"n_rnas": n_both},
+        {
+            "paired_rna_count": n_both,
+            "paired_diff_mean": diff_mean,
+            "paired_diff_median": diff_median,
+            "paired_diff_ci_low": ci_low,
+            "paired_diff_ci_high": ci_high,
+            "notes": ci_note,
+        },
+    )
+
+    # 3. All 12 ordered substitutions.
+    sub_summaries = {}
+    for b1 in ("A", "C", "G", "U"):
+        for b2 in ("A", "C", "G", "U"):
+            if b1 == b2:
+                continue
+            label = f"{b1}->{b2}"
+            st = _agg_mutation_group(work[work["substitution"] == label])
+            sub_summaries[label] = st
+            _add_row("substitution", label, st)
+
+    # 4. Annotated region groups (S, H, I, B, M, E, X, and unknown if present).
+    region_order = list(KNOWN_REGION_LABELS) + (["unknown"] if (work["region_label"] == "unknown").any() else [])
+    region_summaries = {}
+    for lbl in region_order:
+        sub_df = work[work["region_label"] == lbl]
+        st = _agg_mutation_group(sub_df)
+        region_summaries[lbl] = st
+        note = "sparse group (<30 RNAs)" if 0 < st["n_rnas"] < 30 else ""
+        _add_row("annotation_region", lbl, st, {"notes": note})
+
+    # 5. Length bins for descriptive context.
+    length_bin_summaries = {}
+    for lbin in ("30-60", "61-90", "91-120"):
+        st = _agg_mutation_group(work[work["length_bin"] == lbin])
+        length_bin_summaries[lbin] = st
+        _add_row("length_bin", lbin, st)
+
+    summary_df = pd.DataFrame(csv_rows)
+    details = {
+        "overall_micro": overall_micro,
+        "overall_macro": macro_summary,
+        "paired_in_mfe": paired_stats,
+        "unpaired_in_mfe": unpaired_stats,
+        "within_rna_paired_effect": {
+            "n_rnas_both_groups": n_both,
+            "paired_mean_of_rna_means": float(both_df["paired_mean_norm_distance"].mean()) if n_both else None,
+            "unpaired_mean_of_rna_means": float(both_df["unpaired_mean_norm_distance"].mean()) if n_both else None,
+            "paired_median_of_rna_means": float(both_df["paired_mean_norm_distance"].median()) if n_both else None,
+            "unpaired_median_of_rna_means": float(both_df["unpaired_mean_norm_distance"].median()) if n_both else None,
+            "mean_difference": diff_mean,
+            "median_difference": diff_median,
+            "ci_95_low": ci_low,
+            "ci_95_high": ci_high,
+            "bootstrap_replicates": bootstrap_reps if n_both >= 2 else 0,
+            "bootstrap_seed": seed,
+        },
+        "substitutions": sub_summaries,
+        "annotation_regions": region_summaries,
+        "length_bins": length_bin_summaries,
+    }
+    return summary_df, details
