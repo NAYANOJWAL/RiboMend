@@ -1,7 +1,9 @@
 """Unit and integration tests for mutation analysis, cohort splitting, case setup, and disruption."""
 
+import hashlib
 from itertools import product
 import json
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -14,8 +16,20 @@ from scripts.generate_results import (
     build_heatmap_matrix,
     generate_sensitivity_results,
     load_verified_sensitivity_batches,
+    main as results_main,
+    validate_sensitivity_results,
 )
-from scripts.run_benchmark import main as benchmark_main, run_cases, run_sensitivity
+from scripts.run_benchmark import (
+    _canonical_hash,
+    _sha256_file,
+    get_model_settings,
+    main as benchmark_main,
+    run_cases,
+    run_sensitivity,
+    run_sensitivity_diagnostic,
+    select_diagnostic_rnas,
+)
+from src.config import get_config, hash_config
 from src.mutation_analysis import (
     ALLOWED_ORDERED_PAIRS,
     MUTATION_SCAN_COLUMNS,
@@ -23,6 +37,7 @@ from src.mutation_analysis import (
     analyze_disruption,
     apply_mutations,
     assign_cohort_split,
+    build_case_schedule,
     build_cases,
     compatibility_lower_bound,
     compute_per_rna_scan_summary,
@@ -180,7 +195,7 @@ def test_scan_mutations_real_viennarna_integration():
     assert len(rows) == 90
     assert all(r["fold_status"] == "ok" for r in rows)
     g3a = [r for r in rows if r["position"] == 3 and r["alt_base"] == "A"][0]
-    assert g3a["mutated_structure"] == "((.(((((..............))))))).".replace("", "")
+    assert g3a["mutated_structure"] == "((.(((((..............))))))).", "expected exact G3A fold"
     assert g3a["distance"] == 5
 
 
@@ -509,7 +524,7 @@ def test_correction_b_seed_fold_attempt_and_cache_accounting():
     s1, ss1, sa1 = _make_valid_rna(30, "A")
     rec_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "sequence": s1, "annotated_structure": ss1, "structural_annotation": sa1, "source_db": "RFAM"}])
     prof_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None}])
-    split_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "source_db": "RFAM", "length_bin": "30-60", "split": "development", "sequence_sha256": __import__("hashlib").sha256(s1.encode()).hexdigest()}])
+    split_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "source_db": "RFAM", "length_bin": "30-60", "split": "development", "sequence_sha256": hashlib.sha256(s1.encode()).hexdigest()}])
 
     (p_pos, p_alt), (u_pos, u_alt) = select_initiating_mutations("bpRNA_RFAM_1", s1, ss1)
     scan_lookup = {
@@ -744,4 +759,347 @@ def test_per_rna_macro_micro_weighting_and_heatmap_masking():
     assert orig_m[2, 0] == True and fail_m[2, 0] == False  # pos 1 G is original
     assert mat[0, 0] == pytest.approx(3 / 30)  # pos 1 alt A
     assert fail_m[1, 12] == True and np.isnan(mat[1, 12])  # pos 13 alt C failed -> NaN + fail_mask
+
+
+# --- Chapter 11 cleanup audit & validation regression tests (A-E) ---
+
+
+def _build_fixture_cohort(tmp_path, n_rnas: int = 4):
+    rows_rec, rows_prof = [], []
+    tags = ("A", "C", "G", "U", "AC", "AG")
+    lengths = (30, 34, 62, 92, 42, 70)
+    for i in range(n_rnas):
+        rid = f"bpRNA_RFAM_{i + 1:02d}"
+        seq, ann_ss, sa = _make_valid_rna(lengths[i], tags[i])
+        ref_ss = ann_ss
+        rows_rec.append(
+            {
+                "rna_id": rid,
+                "sequence": seq,
+                "annotated_structure": ann_ss,
+                "structural_annotation": sa,
+                "source_db": "RFAM",
+            }
+        )
+        rows_prof.append(
+            {
+                "rna_id": rid,
+                "reference_mfe_structure": ref_ss,
+                "reference_mfe_energy": -4.0,
+                "annotated_distance": 0,
+                "annotated_f1": 1.0,
+                "fold_status": "ok",
+                "error": None,
+            }
+        )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(exist_ok=True)
+    cur_path = data_dir / "curated_rna.parquet"
+    ref_path = data_dir / "reference_folds.parquet"
+    rec_df = pd.DataFrame(rows_rec)
+    prof_df = pd.DataFrame(rows_prof)
+    rec_df.to_parquet(cur_path, index=False)
+    prof_df.to_parquet(ref_path, index=False)
+    return data_dir, cur_path, rec_df, prof_df
+
+
+def test_cleanup_d_energy_delta_validation():
+    seq, ss, sa = _make_valid_rna(30, "A")
+    rows = scan_mutations(
+        seq,
+        rna_id="r1",
+        reference_structure=ss,
+        reference_energy=-5.0,
+        structural_annotation=sa,
+        folder=lambda s: {"structure": "." * 30, "mfe": 0.0 if s[0] != "A" else -5.0},
+    )
+    # Exact check passes including zero delta_mfe (-5.0 - -5.0 == 0.0).
+    validate_scan_rows(
+        rows,
+        seq,
+        ss,
+        rna_id="r1",
+        structural_annotation=sa,
+        reference_energy=-5.0,
+        require_reference_energy=True,
+    )
+
+    # Production path rejects missing or invalid reference_energy.
+    with pytest.raises(ValueError, match="reference_energy is required"):
+        validate_scan_rows(rows, seq, ss, rna_id="r1", require_reference_energy=True)
+    for bad_ref in (True, float("nan"), "bad"):
+        with pytest.raises(ValueError, match="finite real"):
+            validate_scan_rows(rows, seq, ss, rna_id="r1", reference_energy=bad_ref)  # type: ignore[arg-type]
+
+    # Finite but wrong delta_mfe must fail when reference_energy is enforced.
+    bad_delta = [dict(r) for r in rows]
+    bad_delta[0]["delta_mfe"] = float(bad_delta[0]["delta_mfe"]) + 0.01
+    with pytest.raises(ValueError, match="delta_mfe mismatch"):
+        validate_scan_rows(
+            bad_delta,
+            seq,
+            ss,
+            rna_id="r1",
+            structural_annotation=sa,
+            reference_energy=-5.0,
+            require_reference_energy=True,
+        )
+
+    # Failed row keeps null measurements cleanly alongside reference_energy check.
+    with_err = [dict(r) for r in rows]
+    with_err[-1].update(
+        {
+            "fold_status": "error",
+            "error": "fold failed",
+            "mutated_structure": None,
+            "mutated_mfe": None,
+            "distance": None,
+            "f1": None,
+            "delta_mfe": None,
+        }
+    )
+    validate_scan_rows(
+        with_err,
+        seq,
+        ss,
+        rna_id="r1",
+        structural_annotation=sa,
+        reference_energy=-5.0,
+        require_reference_energy=True,
+    )
+
+
+def test_cleanup_c_shared_schedule_and_split_validation(tmp_path):
+    _, _, rec_df, prof_df = _build_fixture_cohort(tmp_path, n_rnas=4)
+    joined, _ = validate_and_join_profiles(rec_df, prof_df)
+    eligible = joined[joined["recovery_eligible"]].sort_values("rna_id").reset_index(drop=True)
+    manifest_df, _ = assign_cohort_split(eligible)
+    split_map = dict(zip(manifest_df["rna_id"], manifest_df["split"]))
+
+    sched_df, h_df = build_case_schedule(eligible, manifest_df)
+    sched_map, h_map = build_case_schedule(eligible, split_map)
+    assert h_df == h_map
+    pd.testing.assert_frame_equal(sched_df, sched_map)
+
+    # Duplicate DataFrame rows, bad labels, or missing/extra mapping keys must raise.
+    dup_man = pd.concat([manifest_df, manifest_df.iloc[:1]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate rna_id"):
+        build_case_schedule(eligible, dup_man)
+
+    bad_map_missing = {k: v for k, v in list(split_map.items())[:-1]}
+    with pytest.raises(ValueError, match="RNA ID mismatch"):
+        build_case_schedule(eligible, bad_map_missing)
+
+    bad_map_extra = {**split_map, "bpRNA_EXTRA_99": "evaluation"}
+    with pytest.raises(ValueError, match="RNA ID mismatch"):
+        build_case_schedule(eligible, bad_map_extra)
+
+    bad_map_label = {**split_map, manifest_df.iloc[0]["rna_id"]: "test"}
+    with pytest.raises(ValueError, match="Invalid split label"):
+        build_case_schedule(eligible, bad_map_label)
+
+
+def test_cleanup_b_case_provenance_legacy_and_model_mismatch(tmp_path, monkeypatch):
+    data_dir, cur_path, _, _ = _build_fixture_cohort(tmp_path, n_rnas=2)
+    out_dir = tmp_path / "cases_out"
+    rep_dir = tmp_path / "cases_rep"
+
+    # Fresh new-format cases write model_settings, case_config, and provenance_hash.
+    res = run_cases(cur_path, out_dir, rep_dir)
+    assert res["reused"] is False
+    saved_sum = json.loads((rep_dir / "case_setup_summary.json").read_text(encoding="utf-8"))
+    assert "provenance_hash" in saved_sum
+    assert saved_sum["model_settings"] == get_model_settings()
+
+    calls = 0
+
+    def counting_folder(s: str) -> dict:
+        nonlocal calls
+        calls += 1
+        return fold_mfe(s)
+
+    assert run_cases(cur_path, out_dir, rep_dir, folder=counting_folder)["reused"] is True
+    assert calls == 0
+
+    # Changing effective temperature rejects reuse with zero folder calls.
+    bad_model = {**get_model_settings(), "temperature": 25.0}
+    monkeypatch.setattr("scripts.run_benchmark.get_model_settings", lambda: bad_model)
+    with pytest.raises(ValueError, match="mismatch current settings"):
+        run_cases(cur_path, out_dir, rep_dir, folder=counting_folder)
+    assert calls == 0
+    monkeypatch.undo()
+
+    # Fractional initial_distance or incompatible initial_structure in Parquet fails before folding.
+    orig_cases_bytes = (out_dir / "recovery_cases.parquet").read_bytes()
+    tamper_c = pd.read_parquet(out_dir / "recovery_cases.parquet")
+    tamper_float = tamper_c.copy()
+    tamper_float["initial_distance"] = tamper_float["initial_distance"].astype("float64") + 0.5
+    tamper_float.to_parquet(out_dir / "recovery_cases.parquet", index=False)
+    with pytest.raises(ValueError, match="do not match"):
+        run_cases(cur_path, out_dir, rep_dir, folder=counting_folder)
+    assert calls == 0
+    (out_dir / "recovery_cases.parquet").write_bytes(orig_cases_bytes)
+
+    # Simulate valid legacy case provenance (summary lacks model_settings; verify via --case-config).
+    legacy_sum = dict(saved_sum)
+    for k in ("guide_version", "model_settings", "case_config", "provenance_hash"):
+        legacy_sum.pop(k)
+    (rep_dir / "case_setup_summary.json").write_text(json.dumps(legacy_sum, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="lacks provenance_hash"):
+        run_cases(cur_path, out_dir, rep_dir, folder=counting_folder)
+
+    # Supply legacy case_setup run_config.json + commit_validation.json matching Git commit 00955c32.
+    legacy_dir = tmp_path / "legacy_cfg"
+    legacy_dir.mkdir()
+    c_sha = "00955c3294314b22f87e05c6b5e6d5ae77b3b6cd"
+    src_hashes = {
+        p: hashlib.sha256(subprocess.check_output(["git", "cat-file", "blob", f"{c_sha}:{p}"])).hexdigest()
+        for p in ("src/config.py", "src/structure_analysis.py", "src/mutation_analysis.py", "scripts/run_benchmark.py")
+    }
+    legacy_cfg = {
+        "guide_version": "V2.0",
+        "viennarna_version": RNA.__version__,
+        "config": get_config(),
+        "config_hash": hash_config(get_config()),
+        "model_settings": get_model_settings(),
+        "source_hashes": src_hashes,
+        "input_dataset_sha256": saved_sum["input_dataset_sha256"],
+        "reference_profile_sha256": saved_sum["reference_profile_sha256"],
+        "split_manifest_sha256": saved_sum["split_manifest_sha256"],
+        "recovery_cases_sha256": saved_sum["recovery_cases_sha256"],
+        "schedule_hash": saved_sum["setup"]["schedule_hash"],
+    }
+    legacy_cfg["run_config_sha256"] = _canonical_hash(legacy_cfg)
+    cfg_file = legacy_dir / "run_config.json"
+    cfg_file.write_text(json.dumps(legacy_cfg, indent=2), encoding="utf-8")
+    (legacy_dir / "commit_validation.json").write_text(
+        json.dumps({"commit_sha": c_sha, "run_config_sha256": legacy_cfg["run_config_sha256"]}, indent=2),
+        encoding="utf-8",
+    )
+    reused_legacy = run_cases(cur_path, out_dir, rep_dir, case_config_path=cfg_file, folder=counting_folder)
+    assert reused_legacy["reused"] is True
+    assert reused_legacy["provenance"]["mode"] == "legacy_case_config"
+    assert calls == 0
+
+
+def test_cleanup_a_and_e_batch_validation_historical_audit_and_diagnostic(tmp_path):
+    data_dir, cur_path, rec_df, prof_df = _build_fixture_cohort(tmp_path, n_rnas=4)
+    rep_dir = tmp_path / "profiling"
+    run_cases(cur_path, data_dir, rep_dir)
+
+    run_dir = tmp_path / "sens_run"
+    res_dir = tmp_path / "results"
+    run_sensitivity(cur_path, data_dir, run_dir, workers=1, batch_size=2)
+    generate_sensitivity_results(cur_path, run_dir, data_dir, res_dir)
+
+    # Diagnostic selection picks dev RNAs only and diagnostic CLI runs cleanly with exact w1/w2 match.
+    split_df = pd.read_csv(data_dir / "split_manifest.csv")
+    d_cur, d_prof, d_meta = select_diagnostic_rnas(rec_df, prof_df, split_df, per_bin=1)
+    assert set(d_cur["rna_id"]).issubset(set(split_df.loc[split_df["split"] == "development", "rna_id"]))
+    assert d_meta["n_selected"] == len(d_cur) >= 1
+
+    diag_out = tmp_path / "diag_out"
+    diag_res = run_sensitivity_diagnostic(cur_path, diag_out, per_bin=1, batch_size=2, folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    assert diag_res["report"]["exact_row_equivalence"] is True
+    assert (diag_out / "diagnostic_report.json").is_file()
+
+    # Production directory cannot be overwritten by diagnostic.
+    with pytest.raises(ValueError, match="separate from production"):
+        run_sensitivity_diagnostic(cur_path, data_dir)
+
+    # Read-only audit passes cleanly without new bulk folds and preserves saved hashes.
+    before_csv_sha = _sha256_file(res_dir / "mutation_impact_summary.csv")
+    audit_out = tmp_path / "audit_out"
+    exit_audit = results_main(
+        [
+            "--task",
+            "validate-sensitivity",
+            "--data",
+            str(cur_path),
+            "--input",
+            str(run_dir),
+            "--data-dir",
+            str(data_dir),
+            "--out",
+            str(audit_out),
+            "--results-dir",
+            str(res_dir),
+            "--report-dir",
+            str(rep_dir),
+        ]
+    )
+    assert exit_audit == 0
+    audit_rep = json.loads((audit_out / "chapter11_cleanup_report.json").read_text(encoding="utf-8"))
+    assert audit_rep["new_folds_executed"]["bulk_cohort_refolds"] == 0
+    assert audit_rep["new_folds_executed"]["case_seed_folds"] == 0
+    assert audit_rep["case_cross_check"]["case_seed_mismatches"] == 0
+    assert _sha256_file(res_dir / "mutation_impact_summary.csv") == before_csv_sha
+
+    # Tamper batch 0 with duplicate key (same per-RNA row count + updated sha256) -> rejected BEFORE writing outputs!
+    pq0 = data_dir / "mutation_scan.parquet" / "batch_0000.parquet"
+    meta0_path = run_dir / "batches" / "batch_0000.json"
+    df0 = pd.read_parquet(pq0)
+    bad_dup = df0.copy()
+    bad_dup.iloc[1] = bad_dup.iloc[0]
+    bad_dup.to_parquet(pq0, index=False)
+    meta0 = json.loads(meta0_path.read_text(encoding="utf-8"))
+    meta0["parquet_sha256"] = _sha256_file(pq0)
+    meta0_path.write_text(json.dumps(meta0, indent=2), encoding="utf-8")
+
+    bad_res_dir = tmp_path / "bad_res"
+    with pytest.raises(ValueError, match="Duplicate scan key"):
+        generate_sensitivity_results(cur_path, run_dir, data_dir, bad_res_dir)
+    assert not (bad_res_dir / "mutation_impact_summary.csv").exists()
+
+    # Restore valid batch 0 and test historical provenance + no mixing on resume + tampered delta/CSV.
+    df0.to_parquet(pq0, index=False)
+    meta0["parquet_sha256"] = _sha256_file(pq0)
+    meta0_path.write_text(json.dumps(meta0, indent=2), encoding="utf-8")
+
+    # Tampered CSV fails validate_sensitivity_results without overwriting inputs.
+    bad_csv_df = pd.read_csv(res_dir / "mutation_impact_summary.csv")
+    bad_csv_df.loc[0, "fraction_disruptive"] = 0.0
+    tampered_res = tmp_path / "tampered_res"
+    tampered_res.mkdir()
+    (tampered_res / "figures").mkdir()
+    bad_csv_df.to_csv(tampered_res / "mutation_impact_summary.csv", index=False)
+    (tampered_res / "figures" / "mutation_sensitivity.png").write_bytes(
+        (res_dir / "figures" / "mutation_sensitivity.png").read_bytes()
+    )
+    with pytest.raises(ValueError, match="numeric mismatch"):
+        validate_sensitivity_results(
+            cur_path, run_dir, data_dir, tmp_path / "audit_fail", results_dir=tampered_res, report_dir=rep_dir
+        )
+
+    # Historical provenance check: differing source_hashes without historical commit record fails explicitly.
+    cfg_path = run_dir / "run_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    hist_commit = "ba1c3eb9d209c2e25f38b9b2973a50b12133b665"
+    cfg["source_hashes"] = {
+        p: hashlib.sha256(subprocess.check_output(["git", "cat-file", "blob", f"{hist_commit}:{p}"])).hexdigest()
+        for p in ("src/config.py", "src/structure_analysis.py", "src/mutation_analysis.py", "scripts/run_benchmark.py")
+    }
+    cfg_no_hash = {k: v for k, v in cfg.items() if k not in ("config_hash", "operational")}
+    new_cfg_hash = _canonical_hash(cfg_no_hash)
+    cfg["config_hash"] = new_cfg_hash
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    for bidx in range(2):
+        bp = run_dir / "batches" / f"batch_{bidx:04d}.json"
+        bm = json.loads(bp.read_text(encoding="utf-8"))
+        bm["config_hash"] = new_cfg_hash
+        bp.write_text(json.dumps(bm, indent=2), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="no producer commit provenance"):
+        load_verified_sensitivity_batches(cur_path, run_dir, data_dir, allow_historical=True)
+
+    # Supply valid historical commit_validation.json -> read-only load succeeds; live resume refuses to mix!
+    (run_dir / "commit_validation.json").write_text(
+        json.dumps({"commit_sha": hist_commit, "config_hash": new_cfg_hash, "source_hashes_match": True}, indent=2),
+        encoding="utf-8",
+    )
+    loaded_df, _, _ = load_verified_sensitivity_batches(cur_path, run_dir, data_dir, allow_historical=True)
+    assert len(loaded_df) == 654
+    with pytest.raises(ValueError, match="mismatch current codebase"):
+        run_sensitivity(cur_path, data_dir, run_dir, workers=1, batch_size=2, resume=True)
+
 

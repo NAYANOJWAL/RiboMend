@@ -1,6 +1,7 @@
 """Mutation application, single-point scanning, cohort split, case setup, and disruption."""
 
 from collections import Counter
+from collections.abc import Mapping
 import hashlib
 import json
 import math
@@ -107,17 +108,32 @@ def apply_mutations(sequence: str, substitutions: list[tuple[int, str]] | tuple[
     return "".join(seq_chars)
 
 
+def _is_finite_real(value: Any) -> bool:
+    return (
+        value is not None
+        and not pd.isna(value)
+        and not isinstance(value, (bool, str, bytes))
+        and isinstance(value, numbers.Real)
+        and math.isfinite(float(value))
+    )
+
+
+def _is_integral_real(value: Any) -> bool:
+    return _is_finite_real(value) and float(value).is_integer()
+
+
+def _normalize_optional(value: Any) -> Any:
+    return None if (value is None or pd.isna(value)) else value
+
+
 def _validate_fold_result(sequence: str, structure: Any, energy: Any) -> tuple[set[tuple[int, int]], float]:
     if not isinstance(structure, str) or len(structure) != len(sequence):
         raise ValueError("folded structure length mismatch")
     pairs = parse_pairs(structure)
     _validate_pairs(sequence, pairs)
-    if isinstance(energy, bool) or not isinstance(energy, numbers.Real):
-        raise ValueError("folded energy is not numeric")
-    mfe = float(energy)
-    if not math.isfinite(mfe):
-        raise ValueError("folded energy is not finite")
-    return pairs, mfe
+    if not _is_finite_real(energy):
+        raise ValueError("folded energy is not a finite real number")
+    return pairs, float(energy)
 
 
 def scan_mutations(
@@ -197,24 +213,6 @@ def scan_mutations(
     return rows
 
 
-def _is_finite_real(value: Any) -> bool:
-    return (
-        value is not None
-        and not pd.isna(value)
-        and not isinstance(value, (bool, str, bytes))
-        and isinstance(value, numbers.Real)
-        and math.isfinite(float(value))
-    )
-
-
-def _is_integral_real(value: Any) -> bool:
-    return _is_finite_real(value) and float(value).is_integer()
-
-
-def _normalize_optional(value: Any) -> Any:
-    return None if (value is None or pd.isna(value)) else value
-
-
 def validate_scan_rows(
     scan_rows: list[dict[str, Any]] | pd.DataFrame,
     sequence: str,
@@ -222,13 +220,22 @@ def validate_scan_rows(
     *,
     rna_id: str | None = None,
     structural_annotation: str | None = None,
+    reference_energy: float | None = None,
+    require_reference_energy: bool = False,
 ) -> list[dict[str, Any]]:
-    """Validate completeness, keys, labels, structures, and metrics for one RNA's 3L scan."""
+    """Validate completeness, keys, labels, structures, delta_mfe, and metrics for one RNA's 3L scan."""
     _validate_sequence(sequence)
     if not isinstance(reference_structure, str) or len(reference_structure) != len(sequence):
         raise ValueError("reference_structure length mismatch")
     ref_pairs = parse_pairs(reference_structure)
     _validate_pairs(sequence, ref_pairs)
+    ref_mfe_float: float | None = None
+    if require_reference_energy and reference_energy is None:
+        raise ValueError("reference_energy is required for scan validation")
+    if reference_energy is not None:
+        if not _is_finite_real(reference_energy):
+            raise ValueError(f"reference_energy must be a finite real number, got {reference_energy!r}")
+        ref_mfe_float = float(reference_energy)
     paired_sites = {i for i, _ in ref_pairs} | {j for _, j in ref_pairs}
     use_sa = isinstance(structural_annotation, str) and len(structural_annotation) == len(sequence)
 
@@ -305,9 +312,15 @@ def validate_scan_rows(
             if err_val is not None:
                 raise ValueError(f"Successful scan row has non-null error at {key}")
             mutant_seq = apply_mutations(sequence, [(pos - 1, alt)])
-            mut_pairs, _ = _validate_fold_result(mutant_seq, mut_ss, mut_mfe)
+            mut_pairs, mut_mfe_float = _validate_fold_result(mutant_seq, mut_ss, mut_mfe)
             if not _is_finite_real(delta_val):
-                raise ValueError(f"Non-finite delta_mfe at {key}")
+                raise ValueError(f"Non-finite delta_mfe {delta_val!r} at {key}")
+            if ref_mfe_float is not None:
+                expected_delta = mut_mfe_float - ref_mfe_float
+                if abs(float(delta_val) - expected_delta) > 1e-12:
+                    raise ValueError(
+                        f"delta_mfe mismatch at {key}: got {delta_val!r}, expected {expected_delta!r}"
+                    )
             cmp_res = compare_pairs(ref_pairs, mut_pairs)
             if not _is_integral_real(dist) or int(float(dist)) != cmp_res["distance"]:
                 raise ValueError(f"Invalid distance {dist!r} at {key}")
@@ -336,6 +349,8 @@ def summarize_scan(
     reference_structure: str | None = None,
     rna_id: str | None = None,
     structural_annotation: str | None = None,
+    reference_energy: float | None = None,
+    require_reference_energy: bool = False,
 ) -> dict[str, Any]:
     """Summarize per-RNA mutation scan outcomes over explicit valid and failed rows."""
     if sequence is not None and reference_structure is not None:
@@ -345,6 +360,8 @@ def summarize_scan(
             reference_structure,
             rna_id=rna_id,
             structural_annotation=structural_annotation,
+            reference_energy=reference_energy,
+            require_reference_energy=require_reference_energy,
         )
         seq_len = len(sequence)
         expected = 3 * seq_len
@@ -599,6 +616,8 @@ def validate_split_manifest(manifest_df: pd.DataFrame, eligible_df: pd.DataFrame
         raise ValueError(f"Split manifest missing columns: {sorted(req - set(manifest_df.columns))}")
     if any(not isinstance(r, str) or not r.strip() for r in manifest_df["rna_id"]) or not manifest_df["rna_id"].is_unique:
         raise ValueError("Split manifest has missing, blank, or duplicate rna_id")
+    if any(not isinstance(r, str) or not r.strip() for r in eligible_df["rna_id"]) or not eligible_df["rna_id"].is_unique:
+        raise ValueError("Eligible records have missing, blank, or duplicate rna_id")
 
     elig_ids = set(eligible_df["rna_id"])
     man_ids = set(manifest_df["rna_id"])
@@ -606,6 +625,10 @@ def validate_split_manifest(manifest_df: pd.DataFrame, eligible_df: pd.DataFrame
         raise ValueError(
             f"Split manifest RNA ID mismatch: missing={len(elig_ids - man_ids)}, extra={len(man_ids - elig_ids)}"
         )
+
+    for col in ("source_db", "length_bin", "split", "sequence_sha256"):
+        if manifest_df[col].isna().any() or any(not isinstance(v, str) or not v.strip() for v in manifest_df[col]):
+            raise ValueError(f"Split manifest column {col!r} contains null or non-string values")
 
     splits = set(manifest_df["split"])
     if not splits.issubset({"development", "evaluation"}):
@@ -632,7 +655,7 @@ def validate_split_manifest(manifest_df: pd.DataFrame, eligible_df: pd.DataFrame
         manifest_df["sequence_sha256"],
     ):
         exp_src, exp_bin, exp_hash = expected_map[rid]
-        if str(src) != exp_src or str(lbin) != exp_bin or str(shash) != exp_hash:
+        if src != exp_src or lbin != exp_bin or shash != exp_hash:
             raise ValueError(f"Split manifest metadata mismatch for {rid}")
 
     dev_mask = manifest_df["split"] == "development"
@@ -674,6 +697,96 @@ def select_initiating_mutations(
     return (p_pos, p_alt), (u_pos, u_alt)
 
 
+CASE_SCHEDULE_COLUMNS = RECOVERY_CASE_COLUMNS[:12]
+
+
+def _validate_split_mapping(split: Mapping[str, str], eligible_ids: set[str]) -> dict[str, str]:
+    """Validate mapping-based split assignments (cannot verify absent source/hash metadata)."""
+    split_map: dict[str, str] = {}
+    for k, v in split.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"Invalid rna_id key in split mapping: {k!r}")
+        if not isinstance(v, str) or v not in {"development", "evaluation"}:
+            raise ValueError(f"Invalid split label {v!r} for {k}")
+        split_map[k] = v
+
+    map_ids = set(split_map.keys())
+    if map_ids != eligible_ids:
+        raise ValueError(
+            f"Split mapping RNA ID mismatch: missing={len(eligible_ids - map_ids)}, "
+            f"extra={len(map_ids - eligible_ids)}"
+        )
+    return split_map
+
+
+def build_case_schedule(
+    eligible_df: pd.DataFrame,
+    split: pd.DataFrame | Mapping[str, str],
+    *,
+    case_seed: int = CASE_SEED,
+) -> tuple[pd.DataFrame, str]:
+    """Build deterministic frozen paired/unpaired initiating schedule and its canonical hash.
+
+    DataFrame manifests validate source_db, length_bin, sequence_sha256, and partition hash
+    disjointness via validate_split_manifest(); dict/mapping inputs only verify exact ID set
+    and development/evaluation labels because they omit sequence hash and source metadata.
+    """
+    req = {"rna_id", "sequence", "reference_mfe_structure"}
+    if req - set(eligible_df.columns):
+        raise ValueError(f"Eligible records missing columns: {sorted(req - set(eligible_df.columns))}")
+    if any(not isinstance(r, str) or not r.strip() for r in eligible_df["rna_id"]) or not eligible_df["rna_id"].is_unique:
+        raise ValueError("Eligible records have missing, blank, or duplicate rna_id")
+
+    eligible_sorted = eligible_df.sort_values("rna_id").reset_index(drop=True)
+    eligible_ids = set(eligible_sorted["rna_id"])
+
+    if isinstance(split, pd.DataFrame):
+        validate_split_manifest(split, eligible_sorted)
+        split_map = dict(zip(split["rna_id"], split["split"]))
+    elif isinstance(split, Mapping):
+        split_map = _validate_split_mapping(split, eligible_ids)
+    else:
+        raise ValueError("split must be a DataFrame or mapping of rna_id to split label")
+
+    rows: list[dict[str, Any]] = []
+    for _, row in eligible_sorted.iterrows():
+        rna_id = row["rna_id"]
+        seq = row["sequence"]
+        target_ss = row["reference_mfe_structure"]
+        (p_pos, p_alt), (u_pos, u_alt) = select_initiating_mutations(rna_id, seq, target_ss, case_seed)
+
+        for label, pos0, alt_base, is_paired in (
+            ("paired", p_pos, p_alt, True),
+            ("unpaired", u_pos, u_alt, False),
+        ):
+            rows.append(
+                {
+                    "case_id": f"{rna_id}:{label}",
+                    "rna_id": rna_id,
+                    "split": split_map[rna_id],
+                    "target_kind": "mfe_reference",
+                    "reference_sequence": seq,
+                    "target_structure": target_ss,
+                    "initiating_position": int(pos0 + 1),
+                    "ref_base": seq[pos0],
+                    "alt_base": alt_base,
+                    "modified_sequence": apply_mutations(seq, [(pos0, alt_base)]),
+                    "protected_positions": json.dumps([pos0 + 1]),
+                    "paired_in_mfe": bool(is_paired),
+                }
+            )
+
+    rows.sort(key=lambda item: item["case_id"])
+    schedule_payload = [
+        [c["case_id"], int(c["initiating_position"]), c["ref_base"], c["alt_base"]] for c in rows
+    ]
+    schedule_hash = hashlib.sha256(
+        json.dumps(schedule_payload, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    sched_df = pd.DataFrame(rows, columns=CASE_SCHEDULE_COLUMNS)
+    return sched_df, schedule_hash
+
+
 def build_cases(
     records: pd.DataFrame,
     profiles: pd.DataFrame,
@@ -688,51 +801,9 @@ def build_cases(
     joined, eligibility = validate_and_join_profiles(records, profiles)
     eligible = joined[joined["recovery_eligible"]].sort_values("rna_id").reset_index(drop=True)
 
-    if isinstance(split, pd.DataFrame):
-        validate_split_manifest(split, eligible)
-        split_map = dict(zip(split["rna_id"], split["split"]))
-    else:
-        split_map = dict(split)
-
     # Freeze complete choice schedule before folding any mutated seed.
-    schedule = []
-    for _, row in eligible.iterrows():
-        rna_id = row["rna_id"]
-        if rna_id not in split_map:
-            raise ValueError(f"Missing split assignment for eligible RNA {rna_id}")
-        seq = row["sequence"]
-        target_ss = row["reference_mfe_structure"]
-        (p_pos, p_alt), (u_pos, u_alt) = select_initiating_mutations(rna_id, seq, target_ss, case_seed)
-
-        for label, pos0, alt_base, is_paired in (
-            ("paired", p_pos, p_alt, True),
-            ("unpaired", u_pos, u_alt, False),
-        ):
-            schedule.append(
-                {
-                    "case_id": f"{rna_id}:{label}",
-                    "rna_id": rna_id,
-                    "split": split_map[rna_id],
-                    "target_kind": "mfe_reference",
-                    "reference_sequence": seq,
-                    "target_structure": target_ss,
-                    "pos0": pos0,
-                    "initiating_position": pos0 + 1,
-                    "ref_base": seq[pos0],
-                    "alt_base": alt_base,
-                    "modified_sequence": apply_mutations(seq, [(pos0, alt_base)]),
-                    "protected_positions": json.dumps([pos0 + 1]),
-                    "paired_in_mfe": is_paired,
-                }
-            )
-
-    schedule.sort(key=lambda item: item["case_id"])
-    schedule_payload = [
-        [c["case_id"], c["initiating_position"], c["ref_base"], c["alt_base"]] for c in schedule
-    ]
-    schedule_hash = hashlib.sha256(
-        json.dumps(schedule_payload, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    sched_df, schedule_hash = build_case_schedule(eligible, split, case_seed=case_seed)
+    schedule = sched_df.to_dict(orient="records")
 
     case_rows: list[dict[str, Any]] = []
     failure_reasons: dict[str, str] = {}
