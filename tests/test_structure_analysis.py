@@ -4,6 +4,8 @@ import json
 import math
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import RNA
 
@@ -414,6 +416,13 @@ def test_run_profile_complete_failure_saves_records_and_nonzero_cli(tmp_path, mo
     assert saved["annotated_f1"].isna().all()
     assert list(saved["error"]) == ["vienna failure", "vienna failure"]
 
+    schema = pq.ParquetFile(out_dir / "reference_folds.parquet").schema_arrow
+    for col in ("rna_id", "reference_mfe_structure", "fold_status", "error"):
+        assert pa.types.is_string(schema.field(col).type)
+    assert pa.types.is_float64(schema.field("reference_mfe_energy").type)
+    assert pa.types.is_int64(schema.field("annotated_distance").type)
+    assert pa.types.is_float64(schema.field("annotated_f1").type)
+
     summary = json.loads((report_dir / "reference_fold_summary.json").read_text(encoding="utf-8"))
     assert summary["n_scheduled"] == 2
     assert summary["n_ok"] == 0
@@ -426,3 +435,53 @@ def test_run_profile_complete_failure_saves_records_and_nonzero_cli(tmp_path, mo
     assert summary["annotated_distance"]["median"] is None
     assert summary["failure_reasons"] == {"vienna failure": 2}
     assert not stale_fig.exists()
+
+
+@pytest.mark.parametrize("bad_len", [30.5, True, None, "30", float("nan")])
+def test_run_profile_rejects_invalid_length_column_before_folding(tmp_path, bad_len):
+    df = _valid_df()
+    df["length"] = [bad_len, bad_len]
+    data_path = tmp_path / "bad_len.parquet"
+    df.to_parquet(data_path, index=False)
+
+    fold_calls = 0
+
+    def counting_folder(seq: str) -> dict:
+        nonlocal fold_calls
+        fold_calls += 1
+        return fold_mfe(seq)
+
+    with pytest.raises(ValueError, match="length column"):
+        run_profile(data_path, tmp_path / "out", tmp_path / "rep", folder=counting_folder)
+    assert fold_calls == 0
+
+
+def test_run_profile_normalized_distance_unequal_lengths_and_schema(tmp_path):
+    seq40 = "GGGGAAAACCCC" + ("A" * 16) + "GGGGAAAACCCC"
+    ss40 = "((((....))))" + ("." * 16) + "((((....))))"
+    df = pd.DataFrame(
+        [
+            {"rna_id": "bpRNA_RFAM_30", "sequence": SYN_SEQ, "annotated_structure": SYN_SS, "length": 30.0},
+            {"rna_id": "bpRNA_RFAM_40", "sequence": seq40, "annotated_structure": ss40, "length": 40.0},
+        ],
+        index=[100, 200],
+    )
+    data_path = tmp_path / "curated.parquet"
+    df.to_parquet(data_path, index=True)
+
+    # Fail row 0 (30 nt) and return all dots for row 1 (40 nt -> distance=8, norm_d=8/40=0.2).
+    def fake_folder(seq: str) -> dict:
+        if len(seq) == 30:
+            raise RuntimeError("boom")
+        return {"structure": "." * len(seq), "mfe": 0.0}
+
+    out_dir = tmp_path / "out"
+    rep_dir = tmp_path / "rep"
+    res = run_profile(data_path, out_dir, rep_dir, folder=fake_folder)
+    assert res["summary"]["n_ok"] == 1
+    assert res["summary"]["n_error"] == 1
+    assert res["summary"]["normalized_distance"]["median"] == pytest.approx(8 / 40)
+
+    schema = pq.ParquetFile(out_dir / "reference_folds.parquet").schema_arrow
+    for col in ("rna_id", "reference_mfe_structure", "fold_status", "error"):
+        assert pa.types.is_string(schema.field(col).type)

@@ -1,9 +1,12 @@
-"""Run reference RNA folding benchmark profile task."""
+"""Run RiboMend reference folding profile and recovery case setup tasks."""
 
 import argparse
 from collections import Counter
 import hashlib
 import json
+import math
+import numbers
+import os
 from pathlib import Path
 import sys
 import time
@@ -17,7 +20,15 @@ import pandas as pd
 import RNA
 
 from src.dataset_processing import compute_numeric_summary
-from src.structure_analysis import _validate_sequence, compare_pairs, fold_mfe, make_model, parse_pairs, target_compatible
+from src.mutation_analysis import assign_cohort_split, build_cases, validate_and_join_profiles
+from src.structure_analysis import (
+    _validate_sequence,
+    compare_pairs,
+    fold_mfe,
+    make_model,
+    parse_pairs,
+    target_compatible,
+)
 
 PROFILE_COLUMNS = [
     "rna_id",
@@ -39,6 +50,17 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _is_valid_integral_length(value, expected_len: int) -> bool:
+    if value is None or pd.isna(value) or isinstance(value, (bool, str, bytes)):
+        return False
+    if not isinstance(value, numbers.Real):
+        return False
+    num = float(value)
+    if not math.isfinite(num) or not num.is_integer():
+        return False
+    return int(num) == expected_len
 
 
 def _validate_curated_input(df: pd.DataFrame) -> None:
@@ -87,8 +109,20 @@ def _validate_curated_input(df: pd.DataFrame) -> None:
 
     if "length" in df.columns:
         for rna_id, seq, val in zip(df["rna_id"], df["sequence"], df["length"]):
-            if pd.isna(val) or int(val) != len(seq):
-                raise ValueError(f"length column mismatch for {rna_id}")
+            if not _is_valid_integral_length(val, len(seq)):
+                raise ValueError(f"length column invalid or mismatch for {rna_id}: {val!r}")
+
+
+def _atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
+    tmp = target.with_name(f".{target.name}.tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, target)
+
+
+def _atomic_write_text(text: str, target: Path) -> None:
+    tmp = target.with_name(f".{target.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def _plot_reference_agreement(
@@ -192,8 +226,8 @@ def run_profile(
 
     runtime_seconds = time.perf_counter() - start_t
     profile_df = pd.DataFrame(rows, columns=PROFILE_COLUMNS)
-    profile_df["reference_mfe_structure"] = profile_df["reference_mfe_structure"].astype("object")
-    profile_df["error"] = profile_df["error"].astype("object")
+    for col in ("rna_id", "reference_mfe_structure", "fold_status", "error"):
+        profile_df[col] = profile_df[col].astype("string")
     profile_df["annotated_distance"] = profile_df["annotated_distance"].astype("Int64")
     profile_df["reference_mfe_energy"] = profile_df["reference_mfe_energy"].astype("float64")
     profile_df["annotated_f1"] = profile_df["annotated_f1"].astype("float64")
@@ -201,7 +235,7 @@ def run_profile(
     out_dir.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
     profile_path = out_dir / "reference_folds.parquet"
-    profile_df.to_parquet(profile_path, index=False)
+    _atomic_write_parquet(profile_df, profile_path)
 
     saved_df = pd.read_parquet(profile_path)
     ok_df = saved_df[saved_df["fold_status"] == "ok"]
@@ -243,7 +277,7 @@ def run_profile(
             "runtime_seconds": float(runtime_seconds),
             "failure_reasons": dict(failure_reasons),
         }
-        summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        _atomic_write_text(json.dumps(summary, indent=2, allow_nan=False), summary_path)
         raise RuntimeError("Every reference fold failed; saved failure records and summary")
 
     lengths_by_id = dict(zip(curated_df["rna_id"], curated_df["sequence"].str.len().astype(float)))
@@ -273,7 +307,7 @@ def run_profile(
         "failure_reasons": dict(failure_reasons),
     }
 
-    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    _atomic_write_text(json.dumps(summary, indent=2, allow_nan=False), summary_path)
     _plot_reference_agreement(norm_dist, ok_df["annotated_f1"], figure_path)
 
     return {
@@ -284,16 +318,90 @@ def run_profile(
     }
 
 
+def _check_existing_manifests(out_dir: Path, manifest_df: pd.DataFrame, cases_df: pd.DataFrame) -> None:
+    manifest_path = out_dir / "split_manifest.csv"
+    cases_path = out_dir / "recovery_cases.parquet"
+    if manifest_path.exists():
+        existing_m = pd.read_csv(manifest_path)
+        if not existing_m.equals(manifest_df):
+            raise ValueError(f"Existing split_manifest.csv at {manifest_path} differs from new split")
+    if cases_path.exists():
+        existing_c = pd.read_parquet(cases_path)
+        cols = ["case_id", "rna_id", "split", "target_kind", "target_structure", "initiating_position", "ref_base", "alt_base"]
+        if list(existing_c.columns) != list(cases_df.columns) or not existing_c[cols].astype(str).equals(cases_df[cols].astype(str)):
+            raise ValueError(f"Existing recovery_cases.parquet at {cases_path} differs from frozen schedule")
+
+
+def run_cases(
+    data_path: Path,
+    out_dir: Path,
+    report_dir: Path,
+    folder=None,
+) -> dict:
+    """Freeze stratified split and paired/unpaired initiating mutations, and fold seeds."""
+    if not data_path.is_file():
+        raise FileNotFoundError(f"Curated parquet file not found: {data_path}")
+    profile_path = data_path.parent / "reference_folds.parquet"
+    if not profile_path.is_file():
+        raise FileNotFoundError(f"Reference profile file not found next to --data: {profile_path}")
+
+    curated_sha256 = _sha256_file(data_path)
+    profile_sha256 = _sha256_file(profile_path)
+    curated_df = pd.read_parquet(data_path)
+    _validate_curated_input(curated_df)
+    profiles_df = pd.read_parquet(profile_path)
+
+    start_t = time.perf_counter()
+    joined, eligibility = validate_and_join_profiles(curated_df, profiles_df)
+    eligible = joined[joined["recovery_eligible"]].reset_index(drop=True)
+    manifest_df, split_summary = assign_cohort_split(eligible)
+    cases_df, setup_summary = build_cases(curated_df, profiles_df, manifest_df, folder=folder)
+    runtime_seconds = time.perf_counter() - start_t
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    _check_existing_manifests(out_dir, manifest_df, cases_df)
+
+    manifest_path = out_dir / "split_manifest.csv"
+    cases_path = out_dir / "recovery_cases.parquet"
+    _atomic_write_text(manifest_df.to_csv(index=False), manifest_path)
+    _atomic_write_parquet(cases_df, cases_path)
+
+    summary = {
+        "input_dataset_sha256": curated_sha256,
+        "reference_profile_sha256": profile_sha256,
+        "viennarna_version": RNA.__version__,
+        "split_manifest_sha256": _sha256_file(manifest_path),
+        "recovery_cases_sha256": _sha256_file(cases_path),
+        "eligibility": eligibility,
+        "split": split_summary,
+        "setup": setup_summary,
+        "runtime_seconds": float(runtime_seconds),
+    }
+    summary_path = report_dir / "case_setup_summary.json"
+    _atomic_write_text(json.dumps(summary, indent=2, allow_nan=False), summary_path)
+
+    if setup_summary["n_scheduled_cases"] > 0 and setup_summary["n_setup_ok"] == 0:
+        raise RuntimeError("All scheduled recovery case seeds failed; saved setup_error records")
+
+    return {
+        "manifest_path": str(manifest_path),
+        "cases_path": str(cases_path),
+        "summary_path": str(summary_path),
+        "summary": summary,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run RiboMend reference folding benchmark tasks.")
-    parser.add_argument("--task", type=str, required=True, choices=["profile"], help="Benchmark task to run.")
+    parser = argparse.ArgumentParser(description="Run RiboMend reference folding and recovery case setup.")
+    parser.add_argument("--task", type=str, required=True, choices=["profile", "cases"], help="Benchmark task to run.")
     parser.add_argument("--data", type=Path, required=True, help="Path to curated_rna.parquet.")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for processed files.")
     parser.add_argument(
         "--report-dir",
         type=Path,
         default=Path("internal/experiment_logs/profiling"),
-        help="Directory for internal reference folding summary and plot.",
+        help="Directory for internal summary JSON and figures.",
     )
     return parser
 
@@ -301,14 +409,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        res = run_profile(args.data, args.out, args.report_dir)
-        s = res["summary"]
-        print(
-            f"Profiled {s['n_scheduled']} RNAs: ok={s['n_ok']}, error={s['n_error']}, "
-            f"all_dot={s['n_all_dot_mfe']}, runtime={s['runtime_seconds']:.2f}s"
-        )
+        if args.task == "profile":
+            res = run_profile(args.data, args.out, args.report_dir)
+            s = res["summary"]
+            print(
+                f"Profiled {s['n_scheduled']} RNAs: ok={s['n_ok']}, error={s['n_error']}, "
+                f"all_dot={s['n_all_dot_mfe']}, runtime={s['runtime_seconds']:.2f}s"
+            )
+        elif args.task == "cases":
+            res = run_cases(args.data, args.out, args.report_dir)
+            s = res["summary"]["setup"]
+            sp = res["summary"]["split"]
+            print(
+                f"Built {s['n_scheduled_cases']} cases ({sp['actual_development']} dev / {sp['actual_evaluation']} eval RNAs): "
+                f"ok={s['n_setup_ok']}, error={s['n_setup_error']}, d0_zero={s['n_already_matches']}, "
+                f"needs_recovery={s['n_needs_recovery']}, runtime={res['summary']['runtime_seconds']:.2f}s"
+            )
     except Exception as exc:
-        print(f"Error running profile task: {exc}", file=sys.stderr)
+        print(f"Error running {args.task} task: {exc}", file=sys.stderr)
         return 1
     return 0
 
