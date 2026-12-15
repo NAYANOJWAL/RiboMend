@@ -1,6 +1,7 @@
 """Structural dot-bracket parsing, pair comparison, and ViennaRNA folding."""
 
 import math
+import numbers
 from typing import Any
 
 import RNA
@@ -125,10 +126,9 @@ def fold_mfe(sequence: str) -> dict[str, Any]:
 
 
 def _validate_unit_interval(value: Any) -> float | None:
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
+    num = float(value)
     if not math.isfinite(num):
         return None
     if -_TOL <= num <= 1.0 + _TOL:
@@ -136,33 +136,53 @@ def _validate_unit_interval(value: Any) -> float | None:
     return None
 
 
-def compute_ensemble_defect_from_bpp(bpp: Any, target: str) -> float | None:
-    """Compute ensemble defect from a 1-based upper-triangular base-pair probability matrix."""
-    length = len(target)
-    if length == 0 or bpp is None or len(bpp) < length + 1:
+def _validate_bpp_matrix(bpp: Any, length: int) -> list[float] | None:
+    """Validate 1-based upper-triangular BPP matrix and return per-base pairing totals."""
+    if length <= 0 or bpp is None:
         return None
-    pairs = parse_pairs(target)
+    try:
+        if len(bpp) < length + 1:
+            return None
+        for i in range(1, length + 1):
+            if bpp[i] is None or len(bpp[i]) < length + 1:
+                return None
+    except TypeError:
+        return None
+
+    totals = [0.0] * (length + 1)
+    for i in range(1, length + 1):
+        row = bpp[i]
+        for j in range(i + 1, length + 1):
+            p = _validate_unit_interval(row[j])
+            if p is None:
+                return None
+            totals[i] += p
+            totals[j] += p
+
+    for i in range(1, length + 1):
+        if totals[i] > 1.0 + _TOL:
+            return None
+        totals[i] = min(1.0, totals[i])
+    return totals
+
+
+def compute_ensemble_defect_from_bpp(bpp: Any, target: str) -> float | None:
+    """Compute ensemble defect from a validated 1-based upper-triangular BPP matrix."""
+    if not isinstance(target, str) or not target:
+        return None
+    try:
+        pairs = parse_pairs(target)
+    except ValueError:
+        return None
+
+    length = len(target)
+    totals = _validate_bpp_matrix(bpp, length)
+    if totals is None:
+        return None
+
     paired_sites = {i for i, _ in pairs} | {j for _, j in pairs}
-
-    pair_sum = 0.0
-    for i, j in pairs:
-        prob = float(bpp[i + 1][j + 1])
-        if not math.isfinite(prob):
-            return None
-        pair_sum += prob
-
-    unpaired_sum = 0.0
-    for i in range(length):
-        if i in paired_sites:
-            continue
-        p = i + 1
-        paired_prob = sum(float(bpp[k][p]) for k in range(1, p)) + sum(
-            float(bpp[p][k]) for k in range(p + 1, length + 1)
-        )
-        if not math.isfinite(paired_prob):
-            return None
-        unpaired_sum += 1.0 - paired_prob
-
+    pair_sum = sum(min(1.0, max(0.0, float(bpp[i + 1][j + 1]))) for i, j in pairs)
+    unpaired_sum = sum(1.0 - totals[i + 1] for i in range(length) if i not in paired_sites)
     defect = 1.0 - (2.0 * pair_sum + unpaired_sum) / length
     return _validate_unit_interval(defect)
 
@@ -185,6 +205,10 @@ def fold_ensemble(sequence: str, target: str) -> dict[str, Any]:
         result["ensemble_status"] = "error"
         return result
 
+    if not pairs_ok:
+        result["target_probability"] = 0.0
+
+    # Run partition function first; skip subsequent ensemble calls if it fails.
     try:
         fc.exp_params_rescale(mfe)
         _, ens_energy = fc.pf()
@@ -193,34 +217,58 @@ def fold_ensemble(sequence: str, target: str) -> dict[str, Any]:
             result["ensemble_status"] = "missing"
             return result
         result["ensemble_energy"] = ens_float
+    except Exception:
+        result["ensemble_status"] = "error"
+        return result
 
-        bpp = fc.bpp()
-        if bpp is None or len(bpp) < len(sequence) + 1:
-            result["ensemble_status"] = "missing"
-            return result
-        result["base_pair_probabilities"] = bpp
+    had_exception = False
 
-        if pairs_ok:
-            result["target_probability"] = _validate_unit_interval(fc.pr_structure(target))
-        else:
-            result["target_probability"] = 0.0
-
-        defect = None
+    if pairs_ok:
         try:
-            defect = _validate_unit_interval(fc.ensemble_defect(target))
+            result["target_probability"] = _validate_unit_interval(fc.pr_structure(target))
         except Exception:
-            defect = None
-        if defect is None:
-            defect = compute_ensemble_defect_from_bpp(bpp, target)
-        result["ensemble_defect"] = defect
+            had_exception = True
 
-        if not pairs_ok:
-            result["ensemble_status"] = "incompatible_target"
-        elif result["target_probability"] is None or result["ensemble_defect"] is None:
+    bpp_valid = False
+    bpp = None
+    try:
+        bpp = fc.bpp()
+        if _validate_bpp_matrix(bpp, len(sequence)) is not None:
+            result["base_pair_probabilities"] = bpp
+            bpp_valid = True
+    except Exception:
+        had_exception = True
+
+    defect = None
+    native_defect_raised = False
+    try:
+        defect = _validate_unit_interval(fc.ensemble_defect(target))
+    except Exception:
+        native_defect_raised = True
+
+    if pairs_ok:
+        # Compatible target: do not mask invalid native defect or missing/invalid BPP as ok.
+        if native_defect_raised:
+            had_exception = True
+        result["ensemble_defect"] = defect if bpp_valid else None
+        if had_exception:
+            result["ensemble_status"] = "error"
+        elif result["target_probability"] is None or result["ensemble_defect"] is None or not bpp_valid:
             result["ensemble_status"] = "missing"
         else:
             result["ensemble_status"] = "ok"
-    except Exception:
-        result["ensemble_status"] = "error"
+    else:
+        # Incompatible target: fall back to validated BPP formula if native defect is unavailable.
+        if defect is None and bpp_valid:
+            defect = compute_ensemble_defect_from_bpp(bpp, target)
+        elif native_defect_raised and not bpp_valid:
+            had_exception = True
+        result["ensemble_defect"] = defect if bpp_valid else None
+        if had_exception:
+            result["ensemble_status"] = "error"
+        elif not bpp_valid or result["ensemble_defect"] is None:
+            result["ensemble_status"] = "missing"
+        else:
+            result["ensemble_status"] = "incompatible_target"
 
     return result

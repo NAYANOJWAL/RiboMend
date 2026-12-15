@@ -16,9 +16,8 @@ import numpy as np
 import pandas as pd
 import RNA
 
-from src.config import PRIMARY_RANGE
 from src.dataset_processing import compute_numeric_summary
-from src.structure_analysis import compare_pairs, fold_mfe, make_model, parse_pairs
+from src.structure_analysis import _validate_sequence, compare_pairs, fold_mfe, make_model, parse_pairs, target_compatible
 
 PROFILE_COLUMNS = [
     "rna_id",
@@ -49,15 +48,47 @@ def _validate_curated_input(df: pd.DataFrame) -> None:
         raise ValueError(f"Missing required columns: {sorted(missing)}")
     if df.empty:
         raise ValueError("Input dataset is empty")
-    if df["rna_id"].isna().any() or not df["rna_id"].is_unique:
-        raise ValueError("rna_id must be non-null and unique")
-    min_len, max_len = PRIMARY_RANGE
+
+    for rna_id in df["rna_id"]:
+        if not isinstance(rna_id, str) or not rna_id.strip():
+            raise ValueError("Invalid blank or null rna_id")
+    if not df["rna_id"].is_unique:
+        raise ValueError("Duplicate rna_id values in input dataset")
+
+    for rna_id, seq in zip(df["rna_id"], df["sequence"]):
+        try:
+            _validate_sequence(seq)
+        except ValueError as exc:
+            raise ValueError(f"Invalid sequence for {rna_id}: {exc}") from exc
+    if not df["sequence"].is_unique:
+        raise ValueError("Duplicate sequences in input dataset")
+
     for rna_id, seq, ss in zip(df["rna_id"], df["sequence"], df["annotated_structure"]):
-        if not isinstance(seq, str) or not isinstance(ss, str):
-            raise ValueError(f"Non-string sequence or structure for {rna_id}")
-        if not (min_len <= len(seq) <= max_len) or len(seq) != len(ss):
-            raise ValueError(f"Invalid length or mismatch for {rna_id}")
-        parse_pairs(ss)
+        if not isinstance(ss, str) or len(ss) != len(seq):
+            raise ValueError(f"Annotated structure length mismatch for {rna_id}")
+        pairs = parse_pairs(ss)
+        if not pairs:
+            raise ValueError(f"All-dot annotated structure (no pairs) for {rna_id}")
+        if any((j - i) <= 3 for i, j in pairs):
+            raise ValueError(f"Annotated pair span <= 3 for {rna_id}")
+        if not target_compatible(seq, ss):
+            raise ValueError(f"Incompatible annotated base pair for {rna_id}")
+
+    if "structural_annotation" in df.columns:
+        for rna_id, seq, sa in zip(df["rna_id"], df["sequence"], df["structural_annotation"]):
+            if not isinstance(sa, str) or len(sa) != len(seq):
+                raise ValueError(f"structural_annotation length mismatch for {rna_id}")
+
+    if "functional_annotation" in df.columns:
+        for rna_id, seq, fa in zip(df["rna_id"], df["sequence"], df["functional_annotation"]):
+            if fa is not None and not pd.isna(fa):
+                if not isinstance(fa, str) or len(fa) != len(seq):
+                    raise ValueError(f"functional_annotation length mismatch for {rna_id}")
+
+    if "length" in df.columns:
+        for rna_id, seq, val in zip(df["rna_id"], df["sequence"], df["length"]):
+            if pd.isna(val) or int(val) != len(seq):
+                raise ValueError(f"length column mismatch for {rna_id}")
 
 
 def _plot_reference_agreement(
@@ -106,15 +137,18 @@ def run_profile(
     data_path: Path,
     out_dir: Path,
     report_dir: Path,
-    folder=fold_mfe,
+    folder=None,
 ) -> dict:
     """Fold every curated RNA sequentially, compare with annotation, and save outputs."""
+    if folder is None:
+        folder = fold_mfe
     if not data_path.is_file():
         raise FileNotFoundError(f"Curated parquet file not found: {data_path}")
 
     dataset_sha256 = _sha256_file(data_path)
     curated_df = pd.read_parquet(data_path)
     _validate_curated_input(curated_df)
+    curated_df = curated_df.reset_index(drop=True)
 
     rows = []
     failure_reasons: Counter[str] = Counter()
@@ -158,44 +192,72 @@ def run_profile(
 
     runtime_seconds = time.perf_counter() - start_t
     profile_df = pd.DataFrame(rows, columns=PROFILE_COLUMNS)
+    profile_df["reference_mfe_structure"] = profile_df["reference_mfe_structure"].astype("object")
+    profile_df["error"] = profile_df["error"].astype("object")
     profile_df["annotated_distance"] = profile_df["annotated_distance"].astype("Int64")
     profile_df["reference_mfe_energy"] = profile_df["reference_mfe_energy"].astype("float64")
     profile_df["annotated_f1"] = profile_df["annotated_f1"].astype("float64")
-
-    ok_mask = profile_df["fold_status"] == "ok"
-    n_scheduled = int(len(profile_df))
-    n_ok = int(ok_mask.sum())
-    n_error = n_scheduled - n_ok
-    if n_ok == 0:
-        raise RuntimeError("Every reference fold failed; cannot complete profile task")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
     profile_path = out_dir / "reference_folds.parquet"
     profile_df.to_parquet(profile_path, index=False)
 
-    # Compute summary metrics directly from saved profile records.
     saved_df = pd.read_parquet(profile_path)
     ok_df = saved_df[saved_df["fold_status"] == "ok"]
-    ok_lengths = curated_df.loc[ok_df.index, "sequence"].str.len().astype(float)
-    norm_dist = ok_df["annotated_distance"].astype(float) / ok_lengths
-
-    n_all_dot = int((ok_df["reference_mfe_structure"].str.contains(r"^\.+$", regex=True)).sum())
-    n_paired = int(len(ok_df) - n_all_dot)
-    n_exact = int((ok_df["annotated_distance"] == 0).sum())
+    n_scheduled = int(len(saved_df))
+    n_ok = int(len(ok_df))
+    n_error = n_scheduled - n_ok
 
     md = make_model()
+    model_settings = {
+        "temperature": float(md.temperature),
+        "dangles": int(md.dangles),
+        "circ": int(md.circ),
+        "noGU": int(md.noGU),
+        "noLP": int(md.noLP),
+        "salt": float(md.salt) if hasattr(md, "salt") else None,
+    }
+
+    summary_path = report_dir / "reference_fold_summary.json"
+    figure_path = report_dir / "reference_agreement.png"
+
+    if n_ok == 0:
+        if figure_path.exists():
+            figure_path.unlink()
+        summary = {
+            "input_dataset_sha256": dataset_sha256,
+            "viennarna_version": RNA.__version__,
+            "model_settings": model_settings,
+            "n_scheduled": n_scheduled,
+            "n_ok": 0,
+            "n_error": n_error,
+            "n_all_dot_mfe": 0,
+            "n_paired_mfe": 0,
+            "n_exact_annotation_match": 0,
+            "exact_annotation_match_pct": None,
+            "annotated_distance": compute_numeric_summary([]),
+            "normalized_distance": compute_numeric_summary([]),
+            "annotated_f1": compute_numeric_summary([]),
+            "reference_mfe_energy": compute_numeric_summary([]),
+            "runtime_seconds": float(runtime_seconds),
+            "failure_reasons": dict(failure_reasons),
+        }
+        summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        raise RuntimeError("Every reference fold failed; saved failure records and summary")
+
+    lengths_by_id = dict(zip(curated_df["rna_id"], curated_df["sequence"].str.len().astype(float)))
+    ok_lengths = ok_df["rna_id"].map(lengths_by_id)
+    norm_dist = ok_df["annotated_distance"].astype(float) / ok_lengths
+
+    n_all_dot = int(ok_df["reference_mfe_structure"].str.contains(r"^\.+$", regex=True).sum())
+    n_paired = n_ok - n_all_dot
+    n_exact = int((ok_df["annotated_distance"] == 0).sum())
+
     summary = {
         "input_dataset_sha256": dataset_sha256,
         "viennarna_version": RNA.__version__,
-        "model_settings": {
-            "temperature": float(md.temperature),
-            "dangles": int(md.dangles),
-            "circ": int(md.circ),
-            "noGU": int(md.noGU),
-            "noLP": int(md.noLP),
-            "salt": float(md.salt) if hasattr(md, "salt") else None,
-        },
+        "model_settings": model_settings,
         "n_scheduled": n_scheduled,
         "n_ok": n_ok,
         "n_error": n_error,
@@ -211,10 +273,7 @@ def run_profile(
         "failure_reasons": dict(failure_reasons),
     }
 
-    summary_path = report_dir / "reference_fold_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-
-    figure_path = report_dir / "reference_agreement.png"
+    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     _plot_reference_agreement(norm_dist, ok_df["annotated_f1"], figure_path)
 
     return {
