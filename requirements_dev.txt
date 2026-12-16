@@ -1,5 +1,4 @@
 -r requirements.txt
 pyarrow>=17,<24
 matplotlib>=3.9,<4
-scipy>=1.13,<2
 pytest>=8,<10

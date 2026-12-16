@@ -84,7 +84,8 @@ def prepare_dataset(
     rejected_df.to_parquet(profiling_dir / "rejected_records.parquet", index=False)
     (profiling_dir / "raw_audit.json").write_text(json.dumps(raw_audit, indent=2), encoding="utf-8")
     (profiling_dir / "curation_audit.json").write_text(json.dumps(curation_audit, indent=2), encoding="utf-8")
-    pd.DataFrame(curation_audit["summary_rows"]).to_csv(summary_path, index=False)
+    summary_csv = pd.DataFrame(curation_audit["summary_rows"]).to_csv(index=False, lineterminator="\n")
+    summary_path.write_bytes(summary_csv.encode("utf-8"))
 
     return {
         "raw_count": len(raw_df),

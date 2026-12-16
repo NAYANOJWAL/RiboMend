@@ -520,29 +520,78 @@ def test_correction_a_frozen_case_protection_and_reuse(tmp_path):
     assert calls == 0
 
 
-def test_correction_b_seed_fold_attempt_and_cache_accounting():
+def test_correction_b_seed_fold_attempt_and_cache_accounting(monkeypatch):
     s1, ss1, sa1 = _make_valid_rna(30, "A")
     rec_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "sequence": s1, "annotated_structure": ss1, "structural_annotation": sa1, "source_db": "RFAM"}])
     prof_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "reference_mfe_structure": ss1, "reference_mfe_energy": -4.0, "annotated_distance": 0, "annotated_f1": 1.0, "fold_status": "ok", "error": None}])
     split_df = pd.DataFrame([{"rna_id": "bpRNA_RFAM_1", "source_db": "RFAM", "length_bin": "30-60", "split": "development", "sequence_sha256": hashlib.sha256(s1.encode()).hexdigest()}])
 
     (p_pos, p_alt), (u_pos, u_alt) = select_initiating_mutations("bpRNA_RFAM_1", s1, ss1)
-    scan_lookup = {
-        ("bpRNA_RFAM_1", p_pos + 1, p_alt): {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": 0.0},
-        ("bpRNA_RFAM_1", u_pos + 1, u_alt): {"fold_status": "error", "error": "cached scan error"},
-    }
-    # Paired reuses valid cache (0 attempts), unpaired hits failed cache (0 retries, setup_error!).
-    _, s_cached = build_cases(rec_df, prof_df, split_df, scan_lookup=scan_lookup, folder=lambda x: (_ for _ in ()).throw(AssertionError("should not fold")))
-    assert s_cached["reused_from_scan"] == 1
-    assert s_cached["cached_scan_failures"] == 1
-    assert s_cached["seed_fold_attempts"] == 0
-    assert s_cached["n_setup_ok"] == 1 and s_cached["n_setup_error"] == 1
+    p_key = ("bpRNA_RFAM_1", p_pos + 1, p_alt)
+    u_key = ("bpRNA_RFAM_1", u_pos + 1, u_alt)
 
-    # Without cache, failing folder still increments seed_fold_attempts and seed_fold_failures.
-    _, s_uncached = build_cases(rec_df, prof_df, split_df, folder=lambda x: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert s_uncached["seed_fold_attempts"] == 2
-    assert s_uncached["seed_fold_failures"] == 2
-    assert s_uncached["seed_fold_successes"] == 0
+    # 1. Paired reuses valid cache (0 fresh folds); unpaired has cached error -> 1 fresh fold attempt succeeds!
+    fresh_calls: list[str] = []
+
+    def fresh_ok_folder(seq: str) -> dict:
+        fresh_calls.append(seq)
+        return {"structure": "." * len(seq), "mfe": 0.0}
+
+    scan_lookup = {
+        p_key: {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": 0.0},
+        u_key: {"fold_status": "error", "error": "cached scan error"},
+    }
+    cases_ok, s_cached_ok = build_cases(rec_df, prof_df, split_df, scan_lookup=scan_lookup, folder=fresh_ok_folder)
+    assert len(fresh_calls) == 1
+    assert s_cached_ok["reused_from_scan"] == 1
+    assert s_cached_ok["cached_scan_failures"] == 1
+    assert s_cached_ok["seed_fold_attempts"] == s_cached_ok["folded_seeds"] == 1
+    assert s_cached_ok["seed_fold_successes"] == 1
+    assert s_cached_ok["seed_fold_failures"] == 0
+    assert s_cached_ok["n_scheduled_cases"] == 2
+    assert s_cached_ok["n_setup_ok"] == 2 and s_cached_ok["n_setup_error"] == 0
+
+    # 2. Cached error followed by failing fresh fold -> 1 fresh attempt fails -> setup_error, no retry.
+    fresh_fail_calls = 0
+
+    def fresh_fail_folder(_seq: str) -> dict:
+        nonlocal fresh_fail_calls
+        fresh_fail_calls += 1
+        raise RuntimeError("fresh fold failed")
+
+    cases_err, s_cached_err = build_cases(rec_df, prof_df, split_df, scan_lookup=scan_lookup, folder=fresh_fail_folder)
+    assert fresh_fail_calls == 1
+    assert s_cached_err["reused_from_scan"] == 1
+    assert s_cached_err["cached_scan_failures"] == 1
+    assert s_cached_err["seed_fold_attempts"] == 1
+    assert s_cached_err["seed_fold_successes"] == 0
+    assert s_cached_err["seed_fold_failures"] == 1
+    assert s_cached_err["n_setup_ok"] == 1 and s_cached_err["n_setup_error"] == 1
+    assert list(cases_err.sort_values("case_id")["setup_status"]) == ["ok", "setup_error"]
+
+    # 3. Missing cache vs full cache share identical schedule_hash and protected locks.
+    cases_uncached, s_uncached = build_cases(rec_df, prof_df, split_df, folder=lambda _s: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert s_uncached["reused_from_scan"] == 0 and s_uncached["cached_scan_failures"] == 0
+    assert s_uncached["seed_fold_attempts"] == 2 and s_uncached["seed_fold_failures"] == 2
+    assert s_uncached["schedule_hash"] == s_cached_ok["schedule_hash"]
+    assert list(cases_ok["protected_positions"]) == list(cases_uncached["protected_positions"])
+
+    # 4. Corrupt cached success payload or unknown cache status fails visibly (not hidden as setup_error).
+    for bad_entry in (
+        {"fold_status": "ok", "mutated_structure": "bad_len", "mutated_mfe": 0.0},
+        {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": float("nan")},
+        {"fold_status": "pending"},
+        "not_a_mapping",
+    ):
+        with pytest.raises(ValueError):
+            build_cases(rec_df, prof_df, split_df, scan_lookup={p_key: bad_entry}, folder=fresh_ok_folder)
+
+    # 5. Internal compare_pairs exception inside build_cases propagates visibly.
+    import src.mutation_analysis as ma
+
+    monkeypatch.setattr(ma, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("metric crash")))
+    with pytest.raises(RuntimeError, match="metric crash"):
+        build_cases(rec_df, prof_df, split_df, folder=fresh_ok_folder)
 
 
 def test_correction_c_and_e_profile_and_split_validation():
@@ -1101,5 +1150,66 @@ def test_cleanup_a_and_e_batch_validation_historical_audit_and_diagnostic(tmp_pa
     assert len(loaded_df) == 654
     with pytest.raises(ValueError, match="mismatch current codebase"):
         run_sensitivity(cur_path, data_dir, run_dir, workers=1, batch_size=2, resume=True)
+
+
+def test_numeric_boundary_scan_payloads_and_csv_lf_writers(tmp_path, monkeypatch):
+    from scripts.prepare_dataset import prepare_dataset
+    import src.mutation_analysis as ma
+
+    seq, ss, sa = _make_valid_rna(30, "A")
+    rows = scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, structural_annotation=sa, folder=lambda s: {"structure": "." * 30, "mfe": 0.0})
+
+    # Numeric scalar boundary safety: reject arrays, huge unrepresentable int, np.bool_, pd.NA without crashing.
+    for bad_ref in (np.array([1.0, 2.0]), 10**400, np.bool_(True), pd.NA):
+        with pytest.raises(ValueError, match="finite real"):
+            validate_scan_rows(rows, seq, ss, rna_id="r1", reference_energy=bad_ref)  # type: ignore[arg-type]
+
+    # Malformed folder outputs in scan_mutations become error rows; internal compare_pairs bug propagates.
+    bad_returns = [None, "bad", {"mfe": 0.0}, {"structure": "bad_len", "mfe": 0.0}, {"structure": "." * 30, "mfe": float("inf")}]
+    idx = 0
+
+    def flaky_scan_folder(s: str) -> dict:
+        nonlocal idx
+        val = bad_returns[idx] if idx < len(bad_returns) else {"structure": "." * 30, "mfe": 0.0}
+        idx += 1
+        return val  # type: ignore[return-value]
+
+    flaky_rows = scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, structural_annotation=sa, folder=flaky_scan_folder)
+    assert len(flaky_rows) == 90
+    assert sum(1 for r in flaky_rows if r["fold_status"] == "error") == len(bad_returns)
+    assert sum(1 for r in flaky_rows if r["fold_status"] == "ok") == 90 - len(bad_returns)
+
+    monkeypatch.setattr(ma, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("internal cmp bug")))
+    with pytest.raises(RuntimeError, match="internal cmp bug"):
+        scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda s: {"structure": "." * 30, "mfe": 0.0})
+    monkeypatch.undo()
+
+    # Future CSV writes use canonical LF without CR/CRLF/CRCRLF across all three scripts.
+    raw_df = pd.DataFrame(
+        [{"id": "bpRNA_RFAM_1", "sequence": seq, "secondary_structure": ss, "structural_annotation": sa, "functional_annotation": None}]
+    )
+    raw_pq = tmp_path / "raw_mini.parquet"
+    raw_df.to_parquet(raw_pq, index=False)
+    prep_out, prep_prof, prep_res = tmp_path / "prep_out", tmp_path / "prep_prof", tmp_path / "prep_res"
+    prepare_dataset(raw_pq, prep_out, prep_prof, prep_res)
+    summary_bytes = (prep_res / "dataset_summary.csv").read_bytes()
+    assert b"\n" in summary_bytes and b"\r" not in summary_bytes
+    assert not pd.read_csv(prep_res / "dataset_summary.csv").empty
+
+    cohort_tmp = tmp_path / "cohort"
+    cohort_tmp.mkdir()
+    _, cur_path, _, _ = _build_fixture_cohort(cohort_tmp, n_rnas=2)
+    cases_out, cases_rep = tmp_path / "c_out", tmp_path / "c_rep"
+    run_cases(cur_path, cases_out, cases_rep)
+    man_bytes = (cases_out / "split_manifest.csv").read_bytes()
+    assert b"\n" in man_bytes and b"\r" not in man_bytes
+    assert len(pd.read_csv(cases_out / "split_manifest.csv")) == 2
+
+    sens_run, sens_res = tmp_path / "s_run", tmp_path / "s_res"
+    run_sensitivity(cur_path, cases_out, sens_run, workers=1, batch_size=2, folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    generate_sensitivity_results(cur_path, sens_run, cases_out, sens_res)
+    sens_csv_bytes = (sens_res / "mutation_impact_summary.csv").read_bytes()
+    assert b"\n" in sens_csv_bytes and b"\r" not in sens_csv_bytes
+    assert not pd.read_csv(sens_res / "mutation_impact_summary.csv").empty
 
 

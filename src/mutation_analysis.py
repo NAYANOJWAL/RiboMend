@@ -61,7 +61,7 @@ RECOVERY_CASE_COLUMNS = [
 
 
 def _is_integral(value: Any) -> bool:
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+    return isinstance(value, numbers.Integral) and not isinstance(value, (bool, np.bool_))
 
 
 def length_bin_label(length: int) -> str:
@@ -109,21 +109,28 @@ def apply_mutations(sequence: str, substitutions: list[tuple[int, str]] | tuple[
 
 
 def _is_finite_real(value: Any) -> bool:
-    return (
-        value is not None
-        and not pd.isna(value)
-        and not isinstance(value, (bool, str, bytes))
-        and isinstance(value, numbers.Real)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def _is_integral_real(value: Any) -> bool:
-    return _is_finite_real(value) and float(value).is_integer()
+    if not _is_finite_real(value):
+        return False
+    if isinstance(value, numbers.Integral):
+        return True
+    return float(value).is_integer()
 
 
 def _normalize_optional(value: Any) -> Any:
-    return None if (value is None or pd.isna(value)) else value
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (float, np.floating)) and math.isnan(float(value)):
+        return None
+    return value
 
 
 def _validate_fold_result(sequence: str, structure: Any, energy: Any) -> tuple[set[tuple[int, int]], float]:
@@ -134,6 +141,17 @@ def _validate_fold_result(sequence: str, structure: Any, energy: Any) -> tuple[s
     if not _is_finite_real(energy):
         raise ValueError("folded energy is not a finite real number")
     return pairs, float(energy)
+
+
+def _validate_fold_payload(sequence: str, payload: Any) -> tuple[str, set[tuple[int, int]], float]:
+    """Validate folder return mapping ('structure', 'mfe') and compatibility."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("folder output must be a mapping with 'structure' and 'mfe'")
+    if "structure" not in payload or "mfe" not in payload:
+        raise ValueError("folder output must contain 'structure' and 'mfe'")
+    structure = payload["structure"]
+    pairs, mfe = _validate_fold_result(sequence, structure, payload["mfe"])
+    return structure, pairs, mfe
 
 
 def scan_mutations(
@@ -154,7 +172,7 @@ def scan_mutations(
         ref_pairs, ref_mfe = _validate_fold_result(sequence, reference_structure, reference_energy)
     else:
         ref_res = fold_fn(sequence)
-        ref_pairs, ref_mfe = _validate_fold_result(sequence, ref_res["structure"], ref_res["mfe"])
+        _, ref_pairs, ref_mfe = _validate_fold_payload(sequence, ref_res)
 
     paired_sites = {i for i, _ in ref_pairs} | {j for _, j in ref_pairs}
     use_sa = isinstance(structural_annotation, str) and len(structural_annotation) == len(sequence)
@@ -173,25 +191,7 @@ def scan_mutations(
             mutant_seq = apply_mutations(sequence, [(pos, alt_base)])
             try:
                 pred = fold_fn(mutant_seq)
-                mut_pairs, mut_mfe = _validate_fold_result(mutant_seq, pred["structure"], pred["mfe"])
-                cmp_res = compare_pairs(ref_pairs, mut_pairs)
-                rows.append(
-                    {
-                        "rna_id": rna_id,
-                        "position": pos + 1,
-                        "ref_base": ref_base,
-                        "alt_base": alt_base,
-                        "paired_in_mfe": paired,
-                        "region_label": region_label,
-                        "mutated_structure": pred["structure"],
-                        "mutated_mfe": mut_mfe,
-                        "distance": int(cmp_res["distance"]),
-                        "f1": float(cmp_res["f1"]),
-                        "delta_mfe": float(mut_mfe - ref_mfe),
-                        "fold_status": "ok",
-                        "error": None,
-                    }
-                )
+                mut_ss, mut_pairs, mut_mfe = _validate_fold_payload(mutant_seq, pred)
             except Exception as exc:
                 rows.append(
                     {
@@ -210,6 +210,26 @@ def scan_mutations(
                         "error": str(exc) or type(exc).__name__,
                     }
                 )
+                continue
+
+            cmp_res = compare_pairs(ref_pairs, mut_pairs)
+            rows.append(
+                {
+                    "rna_id": rna_id,
+                    "position": pos + 1,
+                    "ref_base": ref_base,
+                    "alt_base": alt_base,
+                    "paired_in_mfe": paired,
+                    "region_label": region_label,
+                    "mutated_structure": mut_ss,
+                    "mutated_mfe": mut_mfe,
+                    "distance": int(cmp_res["distance"]),
+                    "f1": float(cmp_res["f1"]),
+                    "delta_mfe": float(mut_mfe - ref_mfe),
+                    "fold_status": "ok",
+                    "error": None,
+                }
+            )
     return rows
 
 
@@ -797,6 +817,9 @@ def build_cases(
     folder=None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Freeze deterministic paired/unpaired initiating mutations and evaluate seed folds."""
+    if scan_lookup is not None and not isinstance(scan_lookup, Mapping):
+        raise ValueError("scan_lookup must be a mapping or None")
+
     fold_fn = fold_mfe if folder is None else folder
     joined, eligibility = validate_and_join_profiles(records, profiles)
     eligible = joined[joined["recovery_eligible"]].sort_values("rna_id").reset_index(drop=True)
@@ -819,71 +842,77 @@ def build_cases(
         scan_key = (item["rna_id"], item["initiating_position"], item["alt_base"])
         cached = scan_lookup.get(scan_key) if scan_lookup else None
 
-        try:
-            if cached is not None:
-                if cached.get("fold_status") == "ok":
-                    seed_ss = cached["mutated_structure"]
-                    seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, cached["mutated_mfe"])
-                    reused_from_scan += 1
-                else:
-                    cached_scan_failures += 1
-                    raise RuntimeError(cached.get("error") or "cached scan fold failed")
+        use_fresh = True
+        if cached is not None:
+            if not isinstance(cached, Mapping):
+                raise ValueError(f"Cached scan entry for {scan_key} must be a mapping")
+            c_status = cached.get("fold_status")
+            if c_status == "ok":
+                if "mutated_structure" not in cached or "mutated_mfe" not in cached:
+                    raise ValueError(f"Cached scan entry for {scan_key} missing structure/mfe")
+                seed_ss = cached["mutated_structure"]
+                seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, cached["mutated_mfe"])
+                reused_from_scan += 1
+                use_fresh = False
+            elif c_status == "error":
+                cached_scan_failures += 1
             else:
-                seed_fold_attempts += 1
-                try:
-                    folded = fold_fn(mod_seq)
-                    seed_ss = folded["structure"]
-                    seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, folded["mfe"])
-                    seed_fold_successes += 1
-                except Exception:
-                    seed_fold_failures += 1
-                    raise
+                raise ValueError(f"Unsupported cached scan fold_status {c_status!r} for {scan_key}")
 
-            cmp_res = compare_pairs(target_pairs, seed_pairs)
-            case_rows.append(
-                {
-                    "case_id": item["case_id"],
-                    "rna_id": item["rna_id"],
-                    "split": item["split"],
-                    "target_kind": item["target_kind"],
-                    "reference_sequence": item["reference_sequence"],
-                    "target_structure": item["target_structure"],
-                    "initiating_position": item["initiating_position"],
-                    "ref_base": item["ref_base"],
-                    "alt_base": item["alt_base"],
-                    "modified_sequence": mod_seq,
-                    "protected_positions": item["protected_positions"],
-                    "paired_in_mfe": item["paired_in_mfe"],
-                    "initial_structure": seed_ss,
-                    "initial_distance": int(cmp_res["distance"]),
-                    "initial_f1": float(cmp_res["f1"]),
-                    "initial_mfe": float(seed_mfe),
-                    "setup_status": "ok",
-                }
-            )
-        except Exception as exc:
-            failure_reasons[item["case_id"]] = str(exc) or type(exc).__name__
-            case_rows.append(
-                {
-                    "case_id": item["case_id"],
-                    "rna_id": item["rna_id"],
-                    "split": item["split"],
-                    "target_kind": item["target_kind"],
-                    "reference_sequence": item["reference_sequence"],
-                    "target_structure": item["target_structure"],
-                    "initiating_position": item["initiating_position"],
-                    "ref_base": item["ref_base"],
-                    "alt_base": item["alt_base"],
-                    "modified_sequence": mod_seq,
-                    "protected_positions": item["protected_positions"],
-                    "paired_in_mfe": item["paired_in_mfe"],
-                    "initial_structure": None,
-                    "initial_distance": None,
-                    "initial_f1": None,
-                    "initial_mfe": None,
-                    "setup_status": "setup_error",
-                }
-            )
+        if use_fresh:
+            seed_fold_attempts += 1
+            try:
+                folded = fold_fn(mod_seq)
+                seed_ss, seed_pairs, seed_mfe = _validate_fold_payload(mod_seq, folded)
+            except Exception as exc:
+                seed_fold_failures += 1
+                failure_reasons[item["case_id"]] = str(exc) or type(exc).__name__
+                case_rows.append(
+                    {
+                        "case_id": item["case_id"],
+                        "rna_id": item["rna_id"],
+                        "split": item["split"],
+                        "target_kind": item["target_kind"],
+                        "reference_sequence": item["reference_sequence"],
+                        "target_structure": item["target_structure"],
+                        "initiating_position": item["initiating_position"],
+                        "ref_base": item["ref_base"],
+                        "alt_base": item["alt_base"],
+                        "modified_sequence": mod_seq,
+                        "protected_positions": item["protected_positions"],
+                        "paired_in_mfe": item["paired_in_mfe"],
+                        "initial_structure": None,
+                        "initial_distance": None,
+                        "initial_f1": None,
+                        "initial_mfe": None,
+                        "setup_status": "setup_error",
+                    }
+                )
+                continue
+            seed_fold_successes += 1
+
+        cmp_res = compare_pairs(target_pairs, seed_pairs)
+        case_rows.append(
+            {
+                "case_id": item["case_id"],
+                "rna_id": item["rna_id"],
+                "split": item["split"],
+                "target_kind": item["target_kind"],
+                "reference_sequence": item["reference_sequence"],
+                "target_structure": item["target_structure"],
+                "initiating_position": item["initiating_position"],
+                "ref_base": item["ref_base"],
+                "alt_base": item["alt_base"],
+                "modified_sequence": mod_seq,
+                "protected_positions": item["protected_positions"],
+                "paired_in_mfe": item["paired_in_mfe"],
+                "initial_structure": seed_ss,
+                "initial_distance": int(cmp_res["distance"]),
+                "initial_f1": float(cmp_res["f1"]),
+                "initial_mfe": float(seed_mfe),
+                "setup_status": "ok",
+            }
+        )
 
     cases_df = pd.DataFrame(case_rows, columns=RECOVERY_CASE_COLUMNS)
     str_cols = [

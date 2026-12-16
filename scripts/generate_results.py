@@ -446,7 +446,7 @@ def generate_sensitivity_results(
     summary_df, agg_details = compute_sensitivity_aggregates(scan_df, per_rna_df, curated_df)
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "mutation_impact_summary.csv"
-    _atomic_write_text(summary_df.to_csv(index=False), csv_path)
+    _atomic_write_text(summary_df.to_csv(index=False, lineterminator="\n"), csv_path)
 
     # Compute independent approved 30-nt synthetic illustrative heatmap under pinned model.
     heatmap_rows = scan_mutations(SYN_HEATMAP_SEQ, rna_id="synthetic_30nt")

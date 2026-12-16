@@ -880,3 +880,354 @@ def test_real_viennarna_30nt_synthetic_integration_and_reproducibility():
     for m in ("greedy", "beam", "guided_beam"):
         r_dot = search(dot_case, m, settings={"FOLD_BUDGET": 6, "BRANCH_LIMIT": 3}, seed=42)
         assert r_dot["archive"][0]["distance"] == 8 and r_dot["fold_calls"] > 0
+
+
+# --- Final cleanup tests: payload errors, deadline consistency, settings, and beam merge ---
+
+
+def _assert_run_invariants(run: dict, case: dict, target_pairs: set[tuple[int, int]]) -> None:
+    x0 = case["modified_sequence"]
+    locks = set(case["protected"])
+    max_edits = case["max_edits"]
+    archive = run["archive"]
+    assert len(archive) == 1 + run["fold_calls"] - run["fold_errors"]
+    assert 0 <= run["fold_errors"] <= run["fold_calls"]
+    assert run["fold_calls"] <= run["proposals"]
+    assert len({e["sequence"] for e in archive}) == len(archive)
+    assert archive[0]["sequence"] == x0 and archive[0]["edit_count"] == 0
+    assert run["max_depth"] == max(e["edit_count"] for e in archive)
+    for entry in archive:
+        seq = entry["sequence"]
+        assert len(seq) == len(x0) and set(seq).issubset({"A", "C", "G", "U"})
+        diffs = {i for i, (a, b) in enumerate(zip(x0, seq)) if a != b}
+        assert diffs.isdisjoint(locks)
+        assert len(diffs) == entry["edit_count"] <= max_edits
+        cmp_res = compare_pairs(target_pairs, parse_pairs(entry["structure"]))
+        assert entry["distance"] == cmp_res["distance"]
+        assert entry["f1"] == pytest.approx(cmp_res["f1"])
+
+
+@pytest.mark.parametrize("method", ["random", "greedy", "beam", "guided_beam"])
+def test_all_methods_fold_payload_errors_invariants_and_metric_propagation(method, monkeypatch):
+    import numpy as np
+
+    locks = set(range(30)) - {15, 16, 17, 18, 19, 20, 21}
+    case = _make_simple_case(protected=locks, max_edits=2)
+    target_pairs = parse_pairs(case["target_structure"])
+
+    # 1. Mixed invalid folder payloads (None, non-mapping, missing keys, bad len/syntax/span/pair, bad energy, exception) + all-dot ok.
+    bad_returns = [
+        None,
+        "bad",
+        {"mfe": 0.0},
+        {"structure": "." * 30},
+        {"structure": "short", "mfe": 0.0},
+        {"structure": "[...]" + "." * 25, "mfe": 0.0},
+        {"structure": "(..)" + "." * 26, "mfe": 0.0},
+        {"structure": ("." * 12) + "(" + ("." * 7) + ")" + ("." * 9), "mfe": 0.0},  # A-A at (12, 20) incompatible
+        {"structure": "." * 30, "mfe": True},
+        {"structure": "." * 30, "mfe": "bad"},
+        {"structure": "." * 30, "mfe": np.array([0.0])},
+        {"structure": "." * 30, "mfe": float("nan")},
+        {"structure": "." * 30, "mfe": float("inf")},
+        {"structure": "." * 30, "mfe": 10**400},
+    ]
+    called: list[str] = []
+
+    def mixed_folder(seq: str):
+        idx = len(called)
+        called.append(seq)
+        if idx == 0:
+            return {"structure": "." * 30, "mfe": 0.0}
+        if 1 <= idx <= len(bad_returns):
+            return bad_returns[idx - 1]
+        if idx == len(bad_returns) + 1:
+            raise RuntimeError("transient error")
+        return {"structure": "." * 30, "mfe": 0.0}
+
+    run = search(case, method, settings={"FOLD_BUDGET": 20, "BRANCH_LIMIT": 20}, seed=42, folder=mixed_folder)
+    assert len(called) == len(set(called))  # no retry
+    assert run["fold_errors"] == len(bad_returns) + 1
+    assert run["fold_calls"] == len(called)
+    assert run["setup_status"] == "ok" and "fold error" in run["error"]
+    _assert_run_invariants(run, case, target_pairs)
+
+    # 2. All failures keep seed-only archive and exact accounting.
+    run_all_err = search(case, method, settings={"FOLD_BUDGET": 5, "BRANCH_LIMIT": 5}, seed=42, folder=lambda _s: None)
+    assert run_all_err["fold_errors"] == run_all_err["fold_calls"] == 5
+    assert len(run_all_err["archive"]) == 1 and run_all_err["max_depth"] == 0
+    _assert_run_invariants(run_all_err, case, target_pairs)
+
+    # 3. Internal compare_pairs exception propagates visibly across all four methods.
+    real_cmp = rs.compare_pairs
+    n_cmp = 0
+
+    def fail_cand_cmp(t, p):
+        nonlocal n_cmp
+        n_cmp += 1
+        if n_cmp >= 2:
+            raise RuntimeError("internal metric failure")
+        return real_cmp(t, p)
+
+    monkeypatch.setattr(rs, "compare_pairs", fail_cand_cmp)
+    with pytest.raises(RuntimeError, match="internal metric failure"):
+        search(case, method, settings={"FOLD_BUDGET": 4, "BRANCH_LIMIT": 4}, folder=lambda s: {"structure": "." * 30, "mfe": 0.0})
+
+
+def test_settings_seed_metadata_mixed_keys_and_numpy_scalars():
+    import numpy as np
+
+    case = _make_simple_case(protected=set(range(30)) - {15}, max_edits=3)
+    no_fold = lambda s: {"structure": "." * 30, "mfe": 0.0}  # noqa: E731
+
+    # Default K=3 seed=42 hash preserved across all 4 methods; non-search metadata ignored cleanly.
+    meta_cfg = {
+        **get_config(),
+        "SPLIT_SEED": 999,
+        "CASE_SEED": 17,
+        "APP_TIMEOUT_S": 5.0,
+        "SELECTED_METHOD": "beam",
+    }
+    expected_h = "3d529b67fb4aefe575f9d3f9b00fe8dc1d04324a5aa32dc0a310a43f3a3d62a1"
+    for m in ("random", "greedy", "beam", "guided_beam"):
+        r = search(case, m, settings=meta_cfg, seed=42, folder=no_fold)
+        assert r["config_hash"] == expected_h and r["method"] == m
+
+    # Explicit seed vs settings["SEED"] decision: mismatch rejected, match accepted.
+    with pytest.raises(ValueError, match="conflicting SEED"):
+        search(case, "greedy", settings={"SEED": 7}, folder=no_fold)
+    r_seed7 = search(case, "greedy", settings={"SEED": 7}, seed=7, folder=no_fold)
+    assert r_seed7["seed"] == 7 and r_seed7["config_hash"] != expected_h
+
+    # NumPy integer/real scalars accepted where valid; arrays and bools rejected.
+    r_np = search(
+        case,
+        "beam",
+        settings={"BEAM_WIDTH": np.int64(2), "BRANCH_LIMIT": np.int64(3), "OFFLINE_TIMEOUT_S": np.float64(5.0)},
+        seed=np.int64(42),  # type: ignore[arg-type]
+        folder=no_fold,
+    )
+    assert r_np["effective_settings"]["BEAM_WIDTH"] == 2 and r_np["effective_settings"]["BRANCH_LIMIT"] == 3
+
+    for bad_cfg in (
+        {"VALID_BASES": "ACGU"},
+        {"VALID_BASES": ["A", "A", "C", "G", "U"]},
+        {"VALID_PAIRS": "AUUACGGC"},
+        {"VALID_PAIRS": ["AU", "AU", "UA", "CG", "GC", "GU", "UG"]},
+        {"PRIMARY_RANGE": (True, 120)},
+        {"PRIMARY_RANGE": np.array([30, 120])},
+        {"EDIT_BUDGETS": (1, 1, 2, 3)},
+        {"EDIT_BUDGETS": "123"},
+        {"SEED": -1},
+        {"SEED": True},
+        {"SPLIT_SEED": -1},
+        {"APP_TIMEOUT_S": 0.0},
+        {"SELECTED_METHOD": "unknown_method"},
+        {1: "bad_mixed_key"},  # type: ignore[dict-item]
+        {"OFFLINE_TIMEOUT_S": np.array([1.0])},
+        {"FOLD_BUDGET": np.bool_(True)},
+    ):
+        with pytest.raises(ValueError):
+            search(case, "random", settings=bad_cfg, folder=no_fold)
+
+    for bad_method in (["random"], None, 123):
+        with pytest.raises(ValueError, match="unsupported search method"):
+            search(case, bad_method)  # type: ignore[arg-type]
+
+    for bad_case in (
+        {**case, "setup_status": ["ok"]},
+        {**case, 1: "extra_int_key"},
+        {**case, "seed_entry": {**case["seed_entry"], "sequence": np.array([case["modified_sequence"]])}},
+    ):
+        with pytest.raises(ValueError):
+            search(bad_case, "greedy", folder=no_fold)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("method", ["random", "greedy", "beam", "guided_beam"])
+def test_cooperative_deadline_all_checkpoints_across_methods(method, monkeypatch):
+    case = _make_simple_case(protected=set(range(30)) - {15, 16}, max_edits=2)
+    orig_gen = rs.generate_moves
+
+    # 1. Expired before generation -> 0 generate_moves, 0 folds.
+    t = 0.0
+    reads = 0
+
+    def expire_on_second_read():
+        nonlocal reads, t
+        reads += 1
+        if reads >= 2:
+            t = 10.0
+        return t
+
+    gen_calls = 0
+
+    def spy_gen(state, c):
+        nonlocal gen_calls
+        gen_calls += 1
+        return orig_gen(state, c)
+
+    fold_calls = 0
+
+    def spy_fold(s: str):
+        nonlocal fold_calls
+        fold_calls += 1
+        return {"structure": "." * 30, "mfe": 0.0}
+
+    monkeypatch.setattr(rs, "generate_moves", spy_gen)
+    r_pre_gen = search(case, method, settings={"OFFLINE_TIMEOUT_S": 1.0}, folder=spy_fold, clock=expire_on_second_read)
+    assert r_pre_gen["stop_reason"] == "timeout"
+    assert gen_calls == 0 and fold_calls == 0
+    monkeypatch.undo()
+
+    # 2. Expired immediately AFTER generation -> stops BEFORE ordering/shuffle and 0 folds.
+    t_after = 0.0
+    ord_calls = 0
+    shuf_calls = 0
+
+    def tick_after_gen(state, c):
+        nonlocal t_after
+        res = orig_gen(state, c)
+        t_after = 5.0
+        return res
+
+    orig_order = rs._order_beam_queue
+    orig_shuffle = random.Random.shuffle
+
+    def spy_order(*args, **kwargs):
+        nonlocal ord_calls
+        ord_calls += 1
+        return orig_order(*args, **kwargs)
+
+    def spy_shuffle(self, x):
+        nonlocal shuf_calls
+        shuf_calls += 1
+        return orig_shuffle(self, x)
+
+    monkeypatch.setattr(rs, "generate_moves", tick_after_gen)
+    monkeypatch.setattr(rs, "_order_beam_queue", spy_order)
+    monkeypatch.setattr(random.Random, "shuffle", spy_shuffle)
+    r_post_gen = search(case, method, settings={"OFFLINE_TIMEOUT_S": 1.0}, folder=spy_fold, clock=lambda: t_after)
+    assert r_post_gen["stop_reason"] == "timeout"
+    assert fold_calls == 0 and ord_calls == 0 and shuf_calls == 0
+    monkeypatch.undo()
+
+    # 3. Failed fold crossing deadline counts once in fold_errors and stops immediately without a 2nd fold.
+    t_fail = 0.0
+    fail_calls = 0
+
+    def fail_and_expire(_seq: str):
+        nonlocal t_fail, fail_calls
+        fail_calls += 1
+        t_fail = 5.0
+        raise RuntimeError("slow fail")
+
+    r_slow_fail = search(case, method, settings={"OFFLINE_TIMEOUT_S": 1.0}, folder=fail_and_expire, clock=lambda: t_fail)
+    assert r_slow_fail["stop_reason"] == "timeout"
+    assert fail_calls == 1 and r_slow_fail["fold_calls"] == 1 and r_slow_fail["fold_errors"] == 1
+    assert len(r_slow_fail["archive"]) == 1
+
+
+def test_beam_cost2_merge_before_pruning_and_trace_mechanism(monkeypatch):
+    # Construct fixture where cost=0 has a coordinated pair jump (0, 11) directly to cost=2 with D=1,
+    # while editable unpaired pos 15 gives 3 cost=1 children with D=4, whose cost=2 children have D=2.
+    # At BEAM_WIDTH=1, merging cost=2 arrivals from BOTH cost=0 pair-jump and cost=1 singles selects
+    # the cost=0 pair-jump (D=1) for expansion at cost=2 -> reaching exact D=0 at cost=3!
+    # Also force one duplicate move across branches to verify BRANCH_LIMIT counts only new attempts (including failures).
+    x0 = "AGCGAAAACGCC" + ("A" * 18)
+    # Pair (1,10)=G-C (compatible; pair jump (1,10)->('A','U') reaches cost=2 with D=1).
+    # Editable: {1, 10, 15}, max_edits=3.
+    target = "((((....))))" + ("." * 18)
+    locks = set(range(30)) - {1, 10, 15}
+    case = _make_simple_case(seq=x0, target=target, protected=locks, max_edits=3)
+    pair_jump_seq = apply_mutations(x0, [(1, "A"), (10, "U")])
+    expansions: list[tuple[int, str]] = []
+    orig_eval = rs._evaluate_up_to
+
+    def spy_eval(ctx, parent, ordered_queue, *, cursor=0, attempt_limit):
+        expansions.append((int(parent["edit_count"]), parent["sequence"]))
+        return orig_eval(ctx, parent, ordered_queue, cursor=cursor, attempt_limit=attempt_limit)
+
+    monkeypatch.setattr(rs, "_evaluate_up_to", spy_eval)
+
+    def clean_folder(s: str) -> dict:
+        edits = {i for i, (a, b) in enumerate(zip(x0, s)) if a != b}
+        if edits == {15}:
+            return {"structure": "..((....)).." + ("." * 18), "mfe": -2.0}  # D=2 (wins cost=1 width=1)
+        if s == pair_jump_seq:
+            return {"structure": ".(((....)))." + ("." * 18), "mfe": -4.0}  # D=1 (beats cost=1->cost=2 D=2!)
+        if edits == {1, 10, 15}:
+            return {"structure": ".(((....)))." + ("." * 18), "mfe": -4.5}
+        return {"structure": "." * 30, "mfe": 0.0}
+
+    r = search(case, "guided_beam", settings={"BEAM_WIDTH": 1, "BRANCH_LIMIT": 10, "FOLD_BUDGET": 100}, seed=42, folder=clean_folder)
+    assert r["stop_reason"] == "beam_exhausted"
+    cost2_parents = [seq for c, seq in expansions if c == 2]
+    assert cost2_parents == [pair_jump_seq]
+    assert any(e["edit_count"] == 2 and e["distance"] == 4 for e in r["archive"])  # pruned cost=2 alternatives retained
+
+    # Duplicate proposals in a child expansion must not consume branch attempts:
+    # Editable {15, 16, 17}, max_edits=2. With BRANCH_LIMIT=2 and deterministic C-first ordering:
+    # Seed tries 15->C (D=2) and 16->C (D=2). At cost=1, 15->C folds (15->C, 16->C) + (15->C, 17->C).
+    # Then 16->C sees (15->C, 16->C) FIRST (already visited -> duplicate), yet STILL folds 2 new moves!
+    dup_case = _make_simple_case(seq=x0, target=target, protected=set(range(30)) - {15, 16, 17}, max_edits=2)
+    monkeypatch.setattr(
+        rs,
+        "_order_beam_queue",
+        lambda q, **kw: sorted(
+            q,
+            key=lambda m: (
+                0 if (len(m["changed_positions"]) == 1 and m["sequence"][m["changed_positions"][0]] == "C") else 1,
+                m["changed_positions"],
+                m["sequence"],
+            ),
+        ),
+    )
+
+    def dup_folder(s: str) -> dict:
+        edits = {i for i, (a, b) in enumerate(zip(x0, s)) if a != b}
+        if edits == {15} or edits == {16}:
+            return {"structure": "..((....)).." + ("." * 18), "mfe": -2.0}
+        return {"structure": "." * 30, "mfe": 0.0}
+
+    r_dup = search(dup_case, "beam", settings={"BEAM_WIDTH": 2, "BRANCH_LIMIT": 2, "FOLD_BUDGET": 100}, seed=42, folder=dup_folder)
+    assert r_dup["fold_calls"] == 6  # 2 at seed + 2 at 15->C + 2 at 16->C!
+    assert r_dup["proposals"] == 7  # 1 duplicate proposal skipped cleanly without costing a branch attempt!
+
+
+def test_random_exhausts_without_regeneration_and_bruteforce_moves():
+    # Brute-force verify generate_moves against independent enumeration for K=1, 2, 3.
+    x0 = "AGCUAAAAACGU" + ("A" * 18)  # (0,11)=A-U, (1,10)=G-G(incompat), (2,9)=C-C(incompat), (3,8)=U-A
+    target = "((((....))))" + ("." * 18)
+    editable = {0, 1, 2, 11}
+    locks = set(range(30)) - editable
+    for k in (1, 2, 3):
+        case_k = _make_simple_case(seq=x0, target=target, protected=locks, max_edits=k)
+        moves = generate_moves(case_k["seed_entry"], case_k)
+        expected_seqs: set[str] = set()
+        for pos in editable:
+            for alt in "ACGU":
+                if alt != x0[pos]:
+                    expected_seqs.add(apply_mutations(x0, [(pos, alt)]))
+        if k >= 2:
+            for i, j in sorted(parse_pairs(target)):
+                if i in editable and j in editable:
+                    for b1, b2 in rs.ALLOWED_ORDERED_PAIRS:
+                        if b1 != x0[i] and b2 != x0[j]:
+                            expected_seqs.add(apply_mutations(x0, [(i, b1), (j, b2)]))
+        assert [m["sequence"] for m in moves] == sorted(expected_seqs)
+
+
+def test_guided_ordering_no_folds_and_pair_deduplication(monkeypatch):
+    target = "((((....))))" + ("." * 18)
+    seq = "AGGGAAACCCCC" + ("A" * 18)
+    parent_ss = ".." + ("." * 28)  # all dots -> (0,11) A-C incompatible lost pair
+    case = _make_simple_case(seq=seq, target=target, protected=set(), max_edits=2, folder=lambda s: {"structure": parent_ss, "mfe": 0.0})
+    g = _prepare_parent_guidance(seq, parent_ss, parse_pairs(target))
+    # Touching both endpoints of incompatible pair (0,11) counts restored=1 once, not 2!
+    cand_two = apply_mutations(seq, [(0, "G"), (11, "U")])
+    assert _guided_priority_terms(cand_two, (0, 11), g) == (1, 2, 0)
+
+    monkeypatch.setattr(rs, "fold_mfe", lambda _s: (_ for _ in ()).throw(AssertionError("ordering must not fold")))
+    queue = generate_moves(case["seed_entry"], case)
+    ordered = _order_beam_queue(queue, parent=case["seed_entry"], target_pairs=parse_pairs(target), rng=random.Random(42), guided=True)
+    assert len(ordered) == len(queue)

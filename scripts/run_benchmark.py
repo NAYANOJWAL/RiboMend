@@ -37,6 +37,8 @@ from src.mutation_analysis import (
     _is_finite_real,
     _is_integral,
     _is_integral_real,
+    _normalize_optional,
+    _validate_fold_payload,
     _validate_fold_result,
     assign_cohort_split,
     build_case_schedule,
@@ -143,15 +145,11 @@ def _current_sensitivity_source_hashes() -> dict[str, str]:
     return {p: _sha256_file(Path(p)) for p in SENSITIVITY_SOURCE_FILES if Path(p).is_file()}
 
 
-def _is_valid_integral_length(value, expected_len: int) -> bool:
-    if value is None or pd.isna(value) or isinstance(value, (bool, str, bytes)):
+def _is_valid_integral_length(value: Any, expected_len: int) -> bool:
+    if not _is_integral_real(value):
         return False
-    if not isinstance(value, numbers.Real):
-        return False
-    num = float(value)
-    if not math.isfinite(num) or not num.is_integer():
-        return False
-    return int(num) == expected_len
+    val_int = int(value) if isinstance(value, numbers.Integral) else int(float(value))
+    return val_int == expected_len
 
 
 def _validate_curated_input(df: pd.DataFrame) -> None:
@@ -194,8 +192,9 @@ def _validate_curated_input(df: pd.DataFrame) -> None:
 
     if "functional_annotation" in df.columns:
         for rna_id, seq, fa in zip(df["rna_id"], df["sequence"], df["functional_annotation"]):
-            if fa is not None and not pd.isna(fa):
-                if not isinstance(fa, str) or len(fa) != len(seq):
+            fa_norm = _normalize_optional(fa)
+            if fa_norm is not None:
+                if not isinstance(fa_norm, str) or len(fa_norm) != len(seq):
                     raise ValueError(f"functional_annotation length mismatch for {rna_id}")
 
     if "length" in df.columns:
@@ -212,7 +211,7 @@ def _atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
 
 def _atomic_write_text(text: str, target: Path) -> None:
     tmp = target.with_name(f".{target.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_bytes(text.encode("utf-8"))
     os.replace(tmp, target)
 
 
@@ -271,22 +270,10 @@ def run_profile(data_path: Path, out_dir: Path, report_dir: Path, folder=None) -
     start_t = time.perf_counter()
 
     for rna_id, seq, ann_ss in zip(curated_df["rna_id"], curated_df["sequence"], curated_df["annotated_structure"]):
+        ann_pairs = parse_pairs(ann_ss)
         try:
             pred = folder(seq)
-            ann_pairs = parse_pairs(ann_ss)
-            pred_pairs = parse_pairs(pred["structure"])
-            cmp_res = compare_pairs(ann_pairs, pred_pairs)
-            rows.append(
-                {
-                    "rna_id": rna_id,
-                    "reference_mfe_structure": pred["structure"],
-                    "reference_mfe_energy": float(pred["mfe"]),
-                    "annotated_distance": int(cmp_res["distance"]),
-                    "annotated_f1": float(cmp_res["f1"]),
-                    "fold_status": "ok",
-                    "error": None,
-                }
-            )
+            pred_ss, pred_pairs, pred_mfe = _validate_fold_payload(seq, pred)
         except Exception as exc:
             err_msg = str(exc) or type(exc).__name__
             failure_reasons[err_msg] += 1
@@ -301,6 +288,20 @@ def run_profile(data_path: Path, out_dir: Path, report_dir: Path, folder=None) -
                     "error": err_msg,
                 }
             )
+            continue
+
+        cmp_res = compare_pairs(ann_pairs, pred_pairs)
+        rows.append(
+            {
+                "rna_id": rna_id,
+                "reference_mfe_structure": pred_ss,
+                "reference_mfe_energy": pred_mfe,
+                "annotated_distance": int(cmp_res["distance"]),
+                "annotated_f1": float(cmp_res["f1"]),
+                "fold_status": "ok",
+                "error": None,
+            }
+        )
 
     runtime_seconds = time.perf_counter() - start_t
     profile_df = pd.DataFrame(rows, columns=PROFILE_COLUMNS)
@@ -742,7 +743,7 @@ def run_cases(
     report_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "split_manifest.csv"
     cases_path = out_dir / "recovery_cases.parquet"
-    _atomic_write_text(manifest_df.to_csv(index=False), manifest_path)
+    _atomic_write_text(manifest_df.to_csv(index=False, lineterminator="\n"), manifest_path)
     _atomic_write_parquet(cases_df, cases_path)
 
     manifest_sha = _sha256_file(manifest_path)
