@@ -1,8 +1,9 @@
-"""Shared monotone mutation action space, bounded evaluator, and baseline recovery search.
+"""Shared monotone mutation action space, bounded evaluator, and recovery search.
 
 Public interfaces:
     generate_moves(state, case) -> list[dict]
     search(case, method, settings=None, seed=SEED, *, folder=None, clock=None) -> dict
+    Supported methods: 'random', 'greedy', 'beam', 'guided_beam'.
 
 Example:
     case = {
@@ -21,7 +22,7 @@ Example:
         },
     }
     moves = generate_moves(case["seed_entry"], case)
-    run = search(case, "greedy", seed=42)
+    run = search(case, "guided_beam", seed=42)
 """
 
 from collections.abc import Callable, Mapping
@@ -62,15 +63,7 @@ from src.structure_analysis import (
     parse_pairs,
 )
 
-BASELINE_METHODS = frozenset({"random", "greedy"})
-SEARCH_SETTING_KEYS = (
-    "MAX_EDITS",
-    "FOLD_BUDGET",
-    "BRANCH_LIMIT",
-    "PROPOSAL_CAP",
-    "BEAM_WIDTH",
-    "OFFLINE_TIMEOUT_S",
-)
+SUPPORTED_METHODS = frozenset({"random", "greedy", "beam", "guided_beam"})
 ALLOWED_SETTINGS_KEYS = frozenset(get_config().keys())
 ALLOWED_CASE_KEYS = frozenset(
     {
@@ -365,8 +358,9 @@ def _verify_monotone_legal_move(
     x0: str,
     protected: frozenset[int],
     max_edits: int,
+    target_pairs: set[tuple[int, int]],
 ) -> int:
-    """Verify proposal legality relative to x0 and strict monotone growth from parent."""
+    """Verify proposal legality relative to x0, target pairs, and monotone growth from parent."""
     _validate_sequence(cand_seq)
     if len(cand_seq) != len(x0):
         raise RuntimeError("illegal proposal length")
@@ -374,6 +368,15 @@ def _verify_monotone_legal_move(
     step_diffs = tuple(i for i, (a, b) in enumerate(zip(parent_seq, cand_seq)) if a != b)
     if len(step_diffs) not in (1, 2) or step_diffs != tuple(changed_positions):
         raise RuntimeError(f"illegal step change positions {changed_positions!r} vs {step_diffs!r}")
+
+    if len(step_diffs) == 2:
+        if step_diffs not in target_pairs:
+            raise RuntimeError(f"illegal two-site proposal {step_diffs} is not a target pair")
+        i, j = step_diffs
+        if (cand_seq[i] + cand_seq[j]) not in VALID_PAIRS:
+            raise RuntimeError(
+                f"illegal two-site proposal at {step_diffs} has incompatible pair {cand_seq[i]}{cand_seq[j]}"
+            )
 
     parent_edits = {i for i, (a, b) in enumerate(zip(x0, parent_seq)) if a != b}
     cand_edits = {i for i, (a, b) in enumerate(zip(x0, cand_seq)) if a != b}
@@ -386,9 +389,13 @@ def _verify_monotone_legal_move(
     return len(cand_edits)
 
 
+def _deadline_expired(ctx: dict[str, Any]) -> bool:
+    return (ctx["clock"]() - ctx["start_t"]) >= ctx["timeout_s"]
+
+
 def _check_global_stop(ctx: dict[str, Any]) -> str | None:
     """Check global termination limits in V2 priority order."""
-    if (ctx["clock"]() - ctx["start_t"]) >= ctx["timeout_s"]:
+    if _deadline_expired(ctx):
         return "timeout"
     if ctx["fold_calls"] >= ctx["fold_budget"]:
         return "fold_budget"
@@ -427,6 +434,7 @@ def _evaluate_up_to(
             ctx["x0"],
             ctx["protected"],
             ctx["max_edits"],
+            ctx["target_pairs"],
         )
 
         if cand_seq in ctx["visited"]:
@@ -435,30 +443,48 @@ def _evaluate_up_to(
                 return valid_children, cursor, gstop
             continue
 
+        # Recheck deadline immediately before marking visited / invoking folder.
+        if _deadline_expired(ctx):
+            return valid_children, cursor, "timeout"
+
         ctx["visited"].add(cand_seq)
         ctx["fold_calls"] += 1
         attempts += 1
 
+        # Catch only folding execution errors or invalid returned fold payloads.
+        pred: Mapping[str, Any] | None
         try:
             pred = ctx["folder"](cand_seq)
-            if not isinstance(pred, Mapping):
-                raise ValueError("folder output must be a dict with 'structure' and 'mfe'")
-            cand_pairs, cand_mfe = _validate_fold_result(cand_seq, pred.get("structure"), pred.get("mfe"))
-            cmp_res = compare_pairs(ctx["target_pairs"], cand_pairs)
-            entry = {
-                "sequence": cand_seq,
-                "structure": str(pred["structure"]),
-                "mfe": float(cand_mfe),
-                "distance": int(cmp_res["distance"]),
-                "f1": float(cmp_res["f1"]),
-                "edit_count": edit_count,
-            }
-            ctx["archive"].append(entry)
-            ctx["max_depth"] = max(int(ctx["max_depth"]), edit_count)
-            valid_children.append(entry)
         except Exception as exc:
             ctx["fold_errors"] += 1
             ctx["last_fold_error"] = str(exc) or type(exc).__name__
+            pred = None
+
+        if pred is not None:
+            if not isinstance(pred, Mapping):
+                ctx["fold_errors"] += 1
+                ctx["last_fold_error"] = "folder output must be a dict with 'structure' and 'mfe'"
+            else:
+                try:
+                    cand_pairs, cand_mfe = _validate_fold_result(
+                        cand_seq, pred.get("structure"), pred.get("mfe")
+                    )
+                except (ValueError, TypeError) as exc:
+                    ctx["fold_errors"] += 1
+                    ctx["last_fold_error"] = str(exc) or type(exc).__name__
+                else:
+                    cmp_res = compare_pairs(ctx["target_pairs"], cand_pairs)
+                    entry = {
+                        "sequence": cand_seq,
+                        "structure": str(pred["structure"]),
+                        "mfe": float(cand_mfe),
+                        "distance": int(cmp_res["distance"]),
+                        "f1": float(cmp_res["f1"]),
+                        "edit_count": edit_count,
+                    }
+                    ctx["archive"].append(entry)
+                    ctx["max_depth"] = max(int(ctx["max_depth"]), edit_count)
+                    valid_children.append(entry)
 
         # Stop immediately after a fold if deadline or global cap was reached.
         gstop = _check_global_stop(ctx)
@@ -538,6 +564,144 @@ def _run_greedy_search(ctx: dict[str, Any], validated_case: dict[str, Any], rng:
     return "edit_limit"
 
 
+def _prepare_parent_guidance(
+    parent_seq: str,
+    parent_structure: str,
+    target_pairs: set[tuple[int, int]],
+) -> dict[str, Any]:
+    """Compute parent-relative disrupted pairs, endpoints, and incompatible lost pairs."""
+    parent_pairs = parse_pairs(parent_structure)
+    cmp_res = compare_pairs(target_pairs, parent_pairs)
+    lost = cmp_res["lost"]
+    unexpected = cmp_res["unexpected"]
+
+    lost_endpoints = {i for i, _ in lost} | {j for _, j in lost}
+    unexpected_endpoints = {i for i, _ in unexpected} | {j for _, j in unexpected}
+
+    incompatible_lost: list[tuple[int, int]] = []
+    incompat_by_site: dict[int, list[tuple[int, int]]] = {}
+    for pair in sorted(lost):
+        i, j = pair
+        if (parent_seq[i] + parent_seq[j]) not in VALID_PAIRS:
+            incompatible_lost.append(pair)
+            incompat_by_site.setdefault(i, []).append(pair)
+            incompat_by_site.setdefault(j, []).append(pair)
+
+    return {
+        "lost": lost,
+        "unexpected": unexpected,
+        "lost_endpoints": lost_endpoints,
+        "unexpected_endpoints": unexpected_endpoints,
+        "incompatible_lost": incompatible_lost,
+        "incompat_by_site": incompat_by_site,
+    }
+
+
+def _guided_priority_terms(
+    cand_seq: str,
+    changed_positions: tuple[int, ...],
+    guidance: Mapping[str, Any],
+) -> tuple[int, int, int]:
+    """Compute V2 Section 12.5 structural priority tuple (restored, lost_hits, unexpected_hits)."""
+    incident_pairs: set[tuple[int, int]] = set()
+    incompat_by_site = guidance["incompat_by_site"]
+    for pos in changed_positions:
+        for pair in incompat_by_site.get(pos, ()):
+            incident_pairs.add(pair)
+
+    restored = sum(1 for i, j in incident_pairs if (cand_seq[i] + cand_seq[j]) in VALID_PAIRS)
+    lost_hits = sum(1 for pos in changed_positions if pos in guidance["lost_endpoints"])
+    unexpected_hits = sum(1 for pos in changed_positions if pos in guidance["unexpected_endpoints"])
+    return restored, lost_hits, unexpected_hits
+
+
+def _order_beam_queue(
+    queue: list[dict[str, Any]],
+    *,
+    parent: Mapping[str, Any],
+    target_pairs: set[tuple[int, int]],
+    rng: random.Random,
+    guided: bool,
+) -> list[dict[str, Any]]:
+    """Order common lexical proposal queue for unguided or structure-guided beam expansion."""
+    if not guided:
+        ordered = list(queue)
+        rng.shuffle(ordered)
+        return ordered
+
+    guidance = _prepare_parent_guidance(parent["sequence"], parent["structure"], target_pairs)
+    keyed: list[tuple[tuple[int, int, int, float, str], dict[str, Any]]] = []
+    for item in queue:
+        tie = rng.random()
+        restored, lost_hits, unexpected_hits = _guided_priority_terms(
+            item["sequence"], item["changed_positions"], guidance
+        )
+        keyed.append(((-restored, -lost_hits, -unexpected_hits, tie, item["sequence"]), item))
+    keyed.sort(key=lambda pair: pair[0])
+    return [pair[1] for pair in keyed]
+
+
+def _run_beam_search(
+    ctx: dict[str, Any],
+    validated_case: dict[str, Any],
+    rng: random.Random,
+    *,
+    guided: bool,
+) -> str:
+    """V2 Section 12.5 shared unguided and structure-guided beam search."""
+    max_edits = ctx["max_edits"]
+    width = ctx["beam_width"]
+    branch_limit = ctx["branch_limit"]
+    layers: dict[int, list[dict[str, Any]]] = {0: [ctx["archive"][0]]}
+
+    for cost in range(max_edits):
+        gstop = _check_global_stop(ctx)
+        if gstop is not None:
+            return gstop
+
+        layer_entries = layers.get(cost, [])
+        if not layer_entries:
+            continue
+
+        unique_by_seq: dict[str, dict[str, Any]] = {}
+        for entry in layer_entries:
+            unique_by_seq.setdefault(entry["sequence"], entry)
+        parents = sorted(unique_by_seq.values(), key=_search_key)[:width]
+
+        for parent in parents:
+            gstop = _check_global_stop(ctx)
+            if gstop is not None:
+                return gstop
+
+            queue = generate_moves(parent, validated_case)
+            if _deadline_expired(ctx):
+                return "timeout"
+
+            ordered_queue = _order_beam_queue(
+                queue,
+                parent=parent,
+                target_pairs=ctx["target_pairs"],
+                rng=rng,
+                guided=guided,
+            )
+            if _deadline_expired(ctx):
+                return "timeout"
+
+            children, _, gstop = _evaluate_up_to(
+                ctx,
+                parent,
+                ordered_queue,
+                cursor=0,
+                attempt_limit=branch_limit,
+            )
+            for child in children:
+                layers.setdefault(child["edit_count"], []).append(child)
+            if gstop is not None:
+                return gstop
+
+    return "beam_exhausted"
+
+
 def search(
     case: Mapping[str, Any],
     method: str,
@@ -547,7 +711,7 @@ def search(
     folder: Callable[[str], Mapping[str, Any]] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
-    """Run bounded recovery search ('random' or 'greedy') on a single validated case.
+    """Run bounded recovery search ('random', 'greedy', 'beam', or 'guided_beam') on a case.
 
     Required case fields:
         case_id, target_structure, modified_sequence, protected (zero-based ints),
@@ -559,8 +723,8 @@ def search(
         archive, fold_calls, proposals, fold_errors, max_depth, elapsed_search_s,
         stop_reason, method, seed, config_hash, effective_settings, error, setup_status.
     """
-    if method not in BASELINE_METHODS:
-        raise ValueError(f"unsupported search method {method!r}; expected one of {sorted(BASELINE_METHODS)}")
+    if method not in SUPPORTED_METHODS:
+        raise ValueError(f"unsupported search method {method!r}; expected one of {sorted(SUPPORTED_METHODS)}")
 
     clock_fn = time.perf_counter if clock is None else clock
     start_t = clock_fn()
@@ -629,6 +793,7 @@ def search(
         "fold_budget": effective["FOLD_BUDGET"],
         "branch_limit": effective["BRANCH_LIMIT"],
         "proposal_cap": effective["PROPOSAL_CAP"],
+        "beam_width": effective["BEAM_WIDTH"],
         "timeout_s": effective["OFFLINE_TIMEOUT_S"],
         "start_t": start_t,
         "clock": clock_fn,
@@ -645,8 +810,10 @@ def search(
     rng = random.Random(effective["SEED"])
     if method == "random":
         stop_reason = _run_random_search(ctx, normalized_case, rng)
-    else:
+    elif method == "greedy":
         stop_reason = _run_greedy_search(ctx, normalized_case, rng)
+    else:
+        stop_reason = _run_beam_search(ctx, normalized_case, rng, guided=(method == "guided_beam"))
 
     err_summary = (
         f"{ctx['fold_errors']} fold error(s); last: {ctx['last_fold_error']}" if ctx["fold_errors"] > 0 else None
