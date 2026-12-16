@@ -34,11 +34,12 @@ from src.dataset_processing import compute_numeric_summary
 from src.mutation_analysis import (
     MUTATION_SCAN_COLUMNS,
     RECOVERY_CASE_COLUMNS,
+    _FoldFailure,
+    _fold_checked,
     _is_finite_real,
     _is_integral,
     _is_integral_real,
     _normalize_optional,
-    _validate_fold_payload,
     _validate_fold_result,
     assign_cohort_split,
     build_case_schedule,
@@ -272,9 +273,8 @@ def run_profile(data_path: Path, out_dir: Path, report_dir: Path, folder=None) -
     for rna_id, seq, ann_ss in zip(curated_df["rna_id"], curated_df["sequence"], curated_df["annotated_structure"]):
         ann_pairs = parse_pairs(ann_ss)
         try:
-            pred = folder(seq)
-            pred_ss, pred_pairs, pred_mfe = _validate_fold_payload(seq, pred)
-        except Exception as exc:
+            pred_ss, pred_pairs, pred_mfe = _fold_checked(seq, folder)
+        except _FoldFailure as exc:
             err_msg = str(exc) or type(exc).__name__
             failure_reasons[err_msg] += 1
             rows.append(

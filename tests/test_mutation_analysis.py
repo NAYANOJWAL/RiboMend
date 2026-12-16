@@ -576,18 +576,58 @@ def test_correction_b_seed_fold_attempt_and_cache_accounting(monkeypatch):
     assert s_uncached["schedule_hash"] == s_cached_ok["schedule_hash"]
     assert list(cases_ok["protected_positions"]) == list(cases_uncached["protected_positions"])
 
-    # 4. Corrupt cached success payload or unknown cache status fails visibly (not hidden as setup_error).
+    # 4. Corrupt/explicit-None/non-string cache entries fail visibly with key in message; empty dict means cache miss.
+    empty_calls: list[str] = []
+    cases_empty, s_empty = build_cases(
+        rec_df,
+        prof_df,
+        split_df,
+        scan_lookup={},
+        folder=lambda s: (empty_calls.append(s) or {"structure": "." * len(s), "mfe": 0.0}),
+    )
+    assert len(empty_calls) == 2 and s_empty["reused_from_scan"] == 0 and len(cases_empty) == 2
+
     for bad_entry in (
-        {"fold_status": "ok", "mutated_structure": "bad_len", "mutated_mfe": 0.0},
-        {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": float("nan")},
-        {"fold_status": "pending"},
+        None,
         "not_a_mapping",
+        {},
+        {"fold_status": np.array(["ok"])},
+        {"fold_status": pd.NA},
+        {"fold_status": True},
+        {"fold_status": 1},
+        {"fold_status": ["ok"]},
+        {"fold_status": "pending"},
+        {"fold_status": "ok"},
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="bpRNA_RFAM_1"):
             build_cases(rec_df, prof_df, split_df, scan_lookup={p_key: bad_entry}, folder=fresh_ok_folder)
 
-    # 5. Internal compare_pairs exception inside build_cases propagates visibly.
+    for bad_ok_entry in (
+        {"fold_status": "ok", "mutated_structure": "bad_len", "mutated_mfe": 0.0},
+        {"fold_status": "ok", "mutated_structure": "." * 30, "mutated_mfe": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            build_cases(rec_df, prof_df, split_df, scan_lookup={p_key: bad_ok_entry}, folder=fresh_ok_folder)
+
+    # 5. Folder ValueError/empty error -> setup_error; validator internal bugs, KeyboardInterrupt, and metric bugs propagate.
     import src.mutation_analysis as ma
+
+    _, s_val_err = build_cases(rec_df, prof_df, split_df, folder=lambda _s: (_ for _ in ()).throw(ValueError("bad seed")))
+    assert s_val_err["seed_fold_failures"] == 2 and s_val_err["n_setup_error"] == 2
+    cases_empty_err, s_empty_err = build_cases(rec_df, prof_df, split_df, folder=lambda _s: (_ for _ in ()).throw(RuntimeError("")))
+    assert s_empty_err["seed_fold_failures"] == 2 and set(cases_empty_err["setup_status"]) == {"setup_error"}
+    assert set(s_empty_err["failure_reasons"].values()) == {"RuntimeError"}
+
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(RuntimeError("seed val bug")))
+        with pytest.raises(RuntimeError, match="seed val bug"):
+            build_cases(rec_df, prof_df, split_df, folder=fresh_ok_folder)
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(TypeError("seed type bug")))
+        with pytest.raises(TypeError, match="seed type bug"):
+            build_cases(rec_df, prof_df, split_df, folder=fresh_ok_folder)
+    with pytest.raises(KeyboardInterrupt):
+        build_cases(rec_df, prof_df, split_df, folder=lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     monkeypatch.setattr(ma, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("metric crash")))
     with pytest.raises(RuntimeError, match="metric crash"):
@@ -1178,6 +1218,22 @@ def test_numeric_boundary_scan_payloads_and_csv_lf_writers(tmp_path, monkeypatch
     assert len(flaky_rows) == 90
     assert sum(1 for r in flaky_rows if r["fold_status"] == "error") == len(bad_returns)
     assert sum(1 for r in flaky_rows if r["fold_status"] == "ok") == 90 - len(bad_returns)
+
+    val_err_rows = scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda _s: (_ for _ in ()).throw(ValueError("fold value err")))
+    assert all(r["fold_status"] == "error" and r["error"] == "fold value err" for r in val_err_rows)
+    empty_err_rows = scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda _s: (_ for _ in ()).throw(RuntimeError("")))
+    assert all(r["fold_status"] == "error" and r["error"] == "RuntimeError" for r in empty_err_rows)
+
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(RuntimeError("scan val bug")))
+        with pytest.raises(RuntimeError, match="scan val bug"):
+            scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(TypeError("scan type bug")))
+        with pytest.raises(TypeError, match="scan type bug"):
+            scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    with pytest.raises(KeyboardInterrupt):
+        scan_mutations(seq, rna_id="r1", reference_structure=ss, reference_energy=-5.0, folder=lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     monkeypatch.setattr(ma, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("internal cmp bug")))
     with pytest.raises(RuntimeError, match="internal cmp bug"):

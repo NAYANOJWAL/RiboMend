@@ -48,9 +48,10 @@ from src.config import (
 )
 from src.mutation_analysis import (
     ALLOWED_ORDERED_PAIRS,
+    _FoldFailure,
+    _fold_checked,
     _is_finite_real,
     _is_integral,
-    _validate_fold_payload,
     _validate_fold_result,
 )
 from src.structure_analysis import (
@@ -518,9 +519,8 @@ def _evaluate_up_to(
 
         # Only catch folding invocation exceptions or invalid returned fold payloads.
         try:
-            pred = ctx["folder"](cand_seq)
-            cand_ss, cand_pairs, cand_mfe = _validate_fold_payload(cand_seq, pred)
-        except Exception as exc:
+            cand_ss, cand_pairs, cand_mfe = _fold_checked(cand_seq, ctx["folder"])
+        except _FoldFailure as exc:
             ctx["fold_errors"] += 1
             ctx["last_fold_error"] = str(exc) or type(exc).__name__
         else:

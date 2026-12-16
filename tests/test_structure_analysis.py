@@ -419,49 +419,6 @@ def test_run_profile_complete_failure_saves_records_and_nonzero_cli(tmp_path, mo
     schema = pq.ParquetFile(out_dir / "reference_folds.parquet").schema_arrow
     for col in ("rna_id", "reference_mfe_structure", "fold_status", "error"):
         assert pa.types.is_string(schema.field(col).type)
-
-
-def test_run_profile_validates_fold_payloads_and_propagates_metric_errors(tmp_path, monkeypatch):
-    import numpy as np
-    import scripts.run_benchmark as rb
-
-    df = _valid_df()
-    # Non-scalar array in length column rejected before folding.
-    bad_df = df.copy()
-    bad_df["length"] = [np.array([30]), np.array([30])]
-    bad_path = tmp_path / "bad_arr.parquet"
-    bad_df.to_parquet(bad_path, index=False)
-    with pytest.raises(ValueError, match="length column"):
-        run_profile(bad_path, tmp_path / "out_arr", tmp_path / "rep_arr")
-
-    good_path = tmp_path / "good.parquet"
-    df.to_parquet(good_path, index=False)
-
-    # Malformed folder outputs (None, missing fields, wrong length, incompatible pairs, nonfinite energy) become error rows.
-    for bad_payload in (
-        None,
-        "bad",
-        {"mfe": -1.0},
-        {"structure": "bad_len", "mfe": -1.0},
-        {"structure": ("." * 8) + "(" + ("." * 12) + ")" + ("." * 8), "mfe": -1.0},  # A-A at (8, 21) incompatible
-        {"structure": "(..)" + "." * 26, "mfe": -1.0},
-        {"structure": "." * 30, "mfe": float("nan")},
-        {"structure": "." * 30, "mfe": True},
-    ):
-        def _folder_seq(seq: str, p=bad_payload):
-            return p if seq == SYN_SEQ else {"structure": "." * len(seq), "mfe": 0.0}
-
-        res = run_profile(good_path, tmp_path / "p_out", tmp_path / "p_rep", folder=_folder_seq)
-        assert res["summary"]["n_error"] == 1 and res["summary"]["n_ok"] == 1
-        saved = pd.read_parquet(res["profile_path"])
-        assert saved.loc[0, "fold_status"] == "error"
-        assert pd.isna(saved.loc[0, "reference_mfe_structure"])
-        assert pd.isna(saved.loc[0, "annotated_distance"])
-
-    # Internal compare_pairs exception propagates visibly rather than becoming fold error.
-    monkeypatch.setattr(rb, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("profile metric bug")))
-    with pytest.raises(RuntimeError, match="profile metric bug"):
-        run_profile(good_path, tmp_path / "m_out", tmp_path / "m_rep", folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
     assert pa.types.is_float64(schema.field("reference_mfe_energy").type)
     assert pa.types.is_int64(schema.field("annotated_distance").type)
     assert pa.types.is_float64(schema.field("annotated_f1").type)
@@ -566,6 +523,32 @@ def test_run_profile_validates_fold_payloads_and_propagates_metric_errors(tmp_pa
         assert saved.loc[0, "fold_status"] == "error"
         assert pd.isna(saved.loc[0, "reference_mfe_structure"])
         assert pd.isna(saved.loc[0, "annotated_distance"])
+
+    # Folder raising ValueError or empty exception becomes a fold error row cleanly (without failing entire run).
+    for exc_obj, expected_msg in ((ValueError("bad seq"), "bad seq"), (RuntimeError(""), "RuntimeError")):
+        def _folder_exc(seq: str, exc=exc_obj):
+            if seq == SYN_SEQ:
+                raise exc
+            return {"structure": "." * len(seq), "mfe": 0.0}
+
+        res_exc = run_profile(good_path, tmp_path / "e_out", tmp_path / "e_rep", folder=_folder_exc)
+        assert res_exc["summary"]["n_error"] == 1 and res_exc["summary"]["n_ok"] == 1
+        saved = pd.read_parquet(res_exc["profile_path"])
+        assert saved.loc[0, "fold_status"] == "error" and saved.loc[0, "error"] == expected_msg
+
+    # Validator unexpected internal errors and BaseException propagate visibly out of run_profile.
+    import src.mutation_analysis as ma
+
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(RuntimeError("validator crash")))
+        with pytest.raises(RuntimeError, match="validator crash"):
+            run_profile(good_path, tmp_path / "v_out", tmp_path / "v_rep", folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    with monkeypatch.context() as m:
+        m.setattr(ma, "_validate_fold_payload", lambda _s, _p: (_ for _ in ()).throw(TypeError("validator type crash")))
+        with pytest.raises(TypeError, match="validator type crash"):
+            run_profile(good_path, tmp_path / "t_out", tmp_path / "t_rep", folder=lambda s: {"structure": "." * len(s), "mfe": 0.0})
+    with pytest.raises(KeyboardInterrupt):
+        run_profile(good_path, tmp_path / "k_out", tmp_path / "k_rep", folder=lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     # Internal compare_pairs exception propagates visibly rather than becoming fold error.
     monkeypatch.setattr(rb, "compare_pairs", lambda _t, _p: (_ for _ in ()).throw(RuntimeError("profile metric bug")))

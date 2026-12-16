@@ -943,13 +943,17 @@ def test_all_methods_fold_payload_errors_invariants_and_metric_propagation(metho
             return bad_returns[idx - 1]
         if idx == len(bad_returns) + 1:
             raise RuntimeError("transient error")
+        if idx == len(bad_returns) + 2:
+            raise ValueError("folder value error")
+        if idx == len(bad_returns) + 3:
+            raise RuntimeError("")
         return {"structure": "." * 30, "mfe": 0.0}
 
-    run = search(case, method, settings={"FOLD_BUDGET": 20, "BRANCH_LIMIT": 20}, seed=42, folder=mixed_folder)
+    run = search(case, method, settings={"FOLD_BUDGET": 22, "BRANCH_LIMIT": 22}, seed=42, folder=mixed_folder)
     assert len(called) == len(set(called))  # no retry
-    assert run["fold_errors"] == len(bad_returns) + 1
+    assert run["fold_errors"] == len(bad_returns) + 3
     assert run["fold_calls"] == len(called)
-    assert run["setup_status"] == "ok" and "fold error" in run["error"]
+    assert run["setup_status"] == "ok" and run["error"] == "17 fold error(s); last: RuntimeError"
     _assert_run_invariants(run, case, target_pairs)
 
     # 2. All failures keep seed-only archive and exact accounting.
@@ -958,7 +962,26 @@ def test_all_methods_fold_payload_errors_invariants_and_metric_propagation(metho
     assert len(run_all_err["archive"]) == 1 and run_all_err["max_depth"] == 0
     _assert_run_invariants(run_all_err, case, target_pairs)
 
-    # 3. Internal compare_pairs exception propagates visibly across all four methods.
+    # 3. Validator internal errors (RuntimeError, TypeError), KeyboardInterrupt, and compare_pairs errors propagate visibly.
+    import src.mutation_analysis as ma
+
+    for exc_type, msg in ((RuntimeError, "validator bug"), (TypeError, "validator type bug")):
+        val_calls = 0
+
+        def ok_once(s: str) -> dict:
+            nonlocal val_calls
+            val_calls += 1
+            return {"structure": "." * 30, "mfe": 0.0}
+
+        with monkeypatch.context() as m:
+            m.setattr(ma, "_validate_fold_payload", lambda _s, _p, et=exc_type, em=msg: (_ for _ in ()).throw(et(em)))
+            with pytest.raises(exc_type, match=msg):
+                search(case, method, settings={"FOLD_BUDGET": 4, "BRANCH_LIMIT": 4}, folder=ok_once)
+        assert val_calls == 1
+
+    with pytest.raises(KeyboardInterrupt):
+        search(case, method, settings={"FOLD_BUDGET": 4, "BRANCH_LIMIT": 4}, folder=lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
+
     real_cmp = rs.compare_pairs
     n_cmp = 0
 

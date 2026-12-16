@@ -1,7 +1,7 @@
 """Mutation application, single-point scanning, cohort split, case setup, and disruption."""
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import hashlib
 import json
 import math
@@ -154,6 +154,25 @@ def _validate_fold_payload(sequence: str, payload: Any) -> tuple[str, set[tuple[
     return structure, pairs, mfe
 
 
+class _FoldFailure(ValueError):
+    """Raised when calling a folder or validating its returned payload fails."""
+
+
+def _fold_checked(
+    sequence: str,
+    folder: Callable[[str], Any],
+) -> tuple[str, set[tuple[int, int]], float]:
+    """Call folder(sequence) and validate its returned fold payload."""
+    try:
+        payload = folder(sequence)
+    except Exception as exc:
+        raise _FoldFailure(str(exc) or type(exc).__name__) from exc
+    try:
+        return _validate_fold_payload(sequence, payload)
+    except ValueError as exc:
+        raise _FoldFailure(str(exc) or "invalid fold payload") from exc
+
+
 def scan_mutations(
     sequence: str,
     rna_id: str | None = None,
@@ -190,9 +209,8 @@ def scan_mutations(
                 continue
             mutant_seq = apply_mutations(sequence, [(pos, alt_base)])
             try:
-                pred = fold_fn(mutant_seq)
-                mut_ss, mut_pairs, mut_mfe = _validate_fold_payload(mutant_seq, pred)
-            except Exception as exc:
+                mut_ss, mut_pairs, mut_mfe = _fold_checked(mutant_seq, fold_fn)
+            except _FoldFailure as exc:
                 rows.append(
                     {
                         "rna_id": rna_id,
@@ -840,13 +858,15 @@ def build_cases(
         target_pairs = parse_pairs(item["target_structure"])
         mod_seq = item["modified_sequence"]
         scan_key = (item["rna_id"], item["initiating_position"], item["alt_base"])
-        cached = scan_lookup.get(scan_key) if scan_lookup else None
 
         use_fresh = True
-        if cached is not None:
+        if scan_lookup is not None and scan_key in scan_lookup:
+            cached = scan_lookup[scan_key]
             if not isinstance(cached, Mapping):
                 raise ValueError(f"Cached scan entry for {scan_key} must be a mapping")
             c_status = cached.get("fold_status")
+            if not isinstance(c_status, str) or c_status not in ("ok", "error"):
+                raise ValueError(f"Unsupported cached scan fold_status {c_status!r} for {scan_key}")
             if c_status == "ok":
                 if "mutated_structure" not in cached or "mutated_mfe" not in cached:
                     raise ValueError(f"Cached scan entry for {scan_key} missing structure/mfe")
@@ -854,17 +874,14 @@ def build_cases(
                 seed_pairs, seed_mfe = _validate_fold_result(mod_seq, seed_ss, cached["mutated_mfe"])
                 reused_from_scan += 1
                 use_fresh = False
-            elif c_status == "error":
-                cached_scan_failures += 1
             else:
-                raise ValueError(f"Unsupported cached scan fold_status {c_status!r} for {scan_key}")
+                cached_scan_failures += 1
 
         if use_fresh:
             seed_fold_attempts += 1
             try:
-                folded = fold_fn(mod_seq)
-                seed_ss, seed_pairs, seed_mfe = _validate_fold_payload(mod_seq, folded)
-            except Exception as exc:
+                seed_ss, seed_pairs, seed_mfe = _fold_checked(mod_seq, fold_fn)
+            except _FoldFailure as exc:
                 seed_fold_failures += 1
                 failure_reasons[item["case_id"]] = str(exc) or type(exc).__name__
                 case_rows.append(
