@@ -245,6 +245,10 @@ def evaluate_candidates(case: Mapping[str, Any], run: Mapping[str, Any]) -> dict
         if stop_reason != "error":
             raise ValueError(f"case {case_id}: setup_error run must have stop_reason='error', got {stop_reason!r}")
         preserved_err = run_error if "error" in run else parsed_case["error"]
+        if preserved_err is not None and not isinstance(preserved_err, str):
+            raise ValueError(
+                f"case {case_id}: setup_error preserved error must be a string or None, got {type(preserved_err).__name__}"
+            )
         return {
             "case_id": case_id,
             "max_edits": max_edits,

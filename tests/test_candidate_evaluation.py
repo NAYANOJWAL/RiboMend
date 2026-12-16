@@ -281,6 +281,28 @@ def test_outcomes_recovery_empty_both_and_status_contracts():
     assert out_setup_err["pareto_frontier"] == [] and out_setup_err["dominated_candidate_ids"] == []
     assert out_setup_err["constraint_violations"] is None
 
+    # Chapter 12 follow-up guard: fallback to case.error if run lacks 'error', precedence for explicit run.error (even None), reject malformed.
+    out_case_fb = evaluate_candidates(
+        _make_case(setup_status="setup_error", error="case setup err"),
+        {"archive": [], "setup_status": "setup_error", "stop_reason": "error"},
+    )
+    assert out_case_fb["error"] == "case setup err"
+    out_explicit_none = evaluate_candidates(
+        _make_case(setup_status="setup_error", error="case setup err"),
+        {"archive": [], "setup_status": "setup_error", "stop_reason": "error", "error": None},
+    )
+    assert out_explicit_none["error"] is None
+    out_run_prec = evaluate_candidates(
+        _make_case(setup_status="setup_error", error="case setup err"),
+        {"archive": [], "setup_status": "setup_error", "stop_reason": "error", "error": "run err"},
+    )
+    assert out_run_prec["error"] == "run err"
+    with pytest.raises(ValueError, match="setup_error preserved error"):
+        evaluate_candidates(
+            {**_make_case(setup_status="setup_error"), "error": 123},
+            {"archive": [], "setup_status": "setup_error", "stop_reason": "error"},
+        )
+
     # Reject ordinary empty archive and contradictory setup/stop states.
     for bad_run in (
         {"archive": [], "setup_status": "ok", "stop_reason": "fold_budget", "error": None},

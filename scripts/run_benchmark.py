@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 import RNA
 
+from scripts.recovery_benchmark import run_recovery
 from src.config import CASE_SEED, SPLIT_SEED, get_config, hash_config
 from src.dataset_processing import compute_numeric_summary
 from src.mutation_analysis import (
@@ -1441,21 +1442,67 @@ def run_sensitivity_diagnostic(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run RiboMend profile, case setup, and sensitivity scan tasks.")
+    parser = argparse.ArgumentParser(
+        description="Run RiboMend profile, case setup, sensitivity scan, and recovery tasks."
+    )
     parser.add_argument(
         "--task",
         type=str,
         required=True,
-        choices=["profile", "cases", "sensitivity", "sensitivity-diagnostic"],
+        choices=["profile", "cases", "sensitivity", "sensitivity-diagnostic", "recovery"],
         help="Benchmark task to run.",
     )
-    parser.add_argument("--data", type=Path, required=True, help="Path to curated_rna.parquet.")
-    parser.add_argument("--out", type=Path, required=True, help="Output directory for processed or diagnostic files.")
+    parser.add_argument(
+        "--data",
+        type=Path,
+        default=None,
+        help="Path to curated_rna.parquet (required for profile, cases, sensitivity, sensitivity-diagnostic).",
+    )
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=None,
+        help="Path to recovery_cases.parquet (required for recovery task).",
+    )
+    parser.add_argument(
+        "--split",
+        type=str,
+        default=None,
+        choices=["development", "evaluation"],
+        help="Cohort split for recovery task ('development' only; 'evaluation' rejected in this version).",
+    )
+    parser.add_argument(
+        "--method",
+        type=str,
+        default=None,
+        choices=["all", "random", "greedy", "beam", "guided_beam"],
+        help="Search method for recovery task (default 'all').",
+    )
+    parser.add_argument(
+        "--target-kind",
+        type=str,
+        default=None,
+        choices=["mfe_reference", "annotated"],
+        help="Target kind for recovery task (default 'mfe_reference'; 'annotated' rejected in this version).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional settings JSON or immutable recovery run_config.json path (recovery task).",
+    )
+    parser.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=None,
+        help="Optional split_manifest.csv path for recovery task (defaults to sibling next to --cases).",
+    )
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for processed, recovery, or diagnostic files.")
     parser.add_argument(
         "--report-dir",
         type=Path,
-        default=Path("internal/experiment_logs/profiling"),
-        help="Directory for profile/cases internal summaries and figures.",
+        default=None,
+        help="Directory for profile/cases internal summaries and figures (default internal/experiment_logs/profiling).",
     )
     parser.add_argument(
         "--case-config",
@@ -1466,29 +1513,88 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-dir",
         type=Path,
-        default=Path("internal/experiment_logs/sensitivity"),
-        help="Directory for sensitivity run_config.json and batch metadata.",
+        default=None,
+        help="Directory for sensitivity run_config.json and batch metadata (default internal/experiment_logs/sensitivity).",
     )
-    parser.add_argument("--workers", type=int, default=1, help="Worker processes for sensitivity task (>= 1).")
-    parser.add_argument("--batch-size", type=int, default=100, help="RNAs per batch for sensitivity task (>= 1).")
+    parser.add_argument("--workers", type=int, default=1, help="Worker processes for sensitivity or recovery task (>= 1).")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="RNAs per batch for sensitivity (default 100) or cases per batch for recovery (default 25) (>= 1).",
+    )
     parser.add_argument("--batch-index", type=int, default=None, help="Optional zero-based batch index to execute.")
-    parser.add_argument("--per-bin", type=int, default=10, help="Max development RNAs per length bin for diagnostic.")
-    parser.add_argument("--resume", action="store_true", help="Resume sensitivity scan skipping verified batches.")
+    parser.add_argument("--per-bin", type=int, default=None, help="Max development RNAs per length bin for diagnostic (default 10).")
+    parser.add_argument("--resume", action="store_true", help="Resume sensitivity or recovery task skipping verified batches.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.task == "recovery":
+            for flag_name, val in (
+                ("--data", args.data),
+                ("--case-config", args.case_config),
+                ("--report-dir", args.report_dir),
+                ("--run-dir", args.run_dir),
+                ("--per-bin", args.per_bin),
+            ):
+                if val is not None:
+                    raise ValueError(f"{flag_name} is not valid with --task recovery")
+            if args.cases is None:
+                raise ValueError("--cases is required for --task recovery")
+            if args.split is None:
+                raise ValueError("--split is required for --task recovery")
+            res = run_recovery(
+                args.cases,
+                args.out,
+                split=args.split,
+                method="all" if args.method is None else args.method,
+                target_kind="mfe_reference" if args.target_kind is None else args.target_kind,
+                config_path=args.config,
+                split_manifest_path=args.split_manifest,
+                workers=args.workers,
+                batch_size=25 if args.batch_size is None else args.batch_size,
+                batch_index=args.batch_index,
+                resume=args.resume,
+            )
+            sc = res["status_counts"]
+            print(
+                f"Recovery benchmark: cases={res['n_scheduled_cases']}, runs={res['n_scheduled_runs']}, "
+                f"completed_batches={res['completed_batches']}, skipped_batches={res['skipped_batches']}, "
+                f"pending_batches={res['pending_batches']}, outcomes={sc['outcome']}, "
+                f"run_statuses={sc['run_status']}, out={res['out_dir']}, elapsed={res['elapsed_seconds']:.2f}s"
+            )
+            return 0
+
+        for flag_name, val in (
+            ("--cases", args.cases),
+            ("--split", args.split),
+            ("--method", args.method),
+            ("--target-kind", args.target_kind),
+            ("--config", args.config),
+            ("--split-manifest", args.split_manifest),
+        ):
+            if val is not None:
+                raise ValueError(f"{flag_name} is only valid with --task recovery")
+        if args.data is None:
+            raise ValueError(f"--data is required for --task {args.task}")
+
+        report_dir = Path("internal/experiment_logs/profiling") if args.report_dir is None else args.report_dir
+        run_dir = Path("internal/experiment_logs/sensitivity") if args.run_dir is None else args.run_dir
+        batch_size = 100 if args.batch_size is None else args.batch_size
+        per_bin = 10 if args.per_bin is None else args.per_bin
+
         if args.task == "profile":
-            res = run_profile(args.data, args.out, args.report_dir)
+            res = run_profile(args.data, args.out, report_dir)
             s = res["summary"]
             print(
                 f"Profiled {s['n_scheduled']} RNAs: ok={s['n_ok']}, error={s['n_error']}, "
                 f"all_dot={s['n_all_dot_mfe']}, runtime={s['runtime_seconds']:.2f}s"
             )
         elif args.task == "cases":
-            res = run_cases(args.data, args.out, args.report_dir, case_config_path=args.case_config)
+            res = run_cases(args.data, args.out, report_dir, case_config_path=args.case_config)
             s = res["summary"]["setup"]
             sp = res["summary"]["split"]
             tag = "Reused" if res.get("reused") else "Built"
@@ -1501,9 +1607,9 @@ def main(argv: list[str] | None = None) -> int:
             res = run_sensitivity(
                 args.data,
                 args.out,
-                args.run_dir,
+                run_dir,
                 workers=args.workers,
-                batch_size=args.batch_size,
+                batch_size=batch_size,
                 batch_index=args.batch_index,
                 resume=args.resume,
             )
@@ -1516,8 +1622,8 @@ def main(argv: list[str] | None = None) -> int:
             res = run_sensitivity_diagnostic(
                 args.data,
                 args.out,
-                per_bin=args.per_bin,
-                batch_size=args.batch_size,
+                per_bin=per_bin,
+                batch_size=batch_size,
             )
             r = res["report"]
             print(
